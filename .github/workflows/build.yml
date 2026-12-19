@@ -1,0 +1,1191 @@
+name: Build VibePlayer APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write source files
+        run: |
+          mkdir -p src/app/src/main/java/com/jangyaz/vibeplayer src/app/src/main/res/values src/app/src/main/res/drawable src/app/src/main/res/mipmap-anydpi-v26
+          cd src
+          cat > settings.gradle <<'EOF_SRC'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "VibePlayer"
+          include ':app'
+          EOF_SRC
+          cat > build.gradle <<'EOF_SRC'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          EOF_SRC
+          cat > gradle.properties <<'EOF_SRC'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.nonTransitiveRClass=true
+          EOF_SRC
+          cat > app/build.gradle <<'EOF_SRC'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.jangyaz.vibeplayer'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId 'com.jangyaz.vibeplayer'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+
+              buildTypes {
+                  release { minifyEnabled false }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+
+              lint { abortOnError false; checkReleaseBuilds false }
+          }
+          EOF_SRC
+          cat > app/src/main/AndroidManifest.xml <<'EOF_SRC'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.VIBRATE" />
+
+              <application
+                  android:label="@string/app_name"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher"
+                  android:theme="@android:style/Theme.Material.NoActionBar"
+                  android:supportsRtl="true">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTask"
+                      android:screenOrientation="portrait"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.VIEW" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <data android:scheme="content" android:mimeType="audio/*" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF_SRC
+          cat > app/src/main/res/values/strings.xml <<'EOF_SRC'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">진동 플레이어</string>
+          </resources>
+          EOF_SRC
+          cat > app/src/main/res/values/colors.xml <<'EOF_SRC'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="icon_bg">#7C4DFF</color>
+          </resources>
+          EOF_SRC
+          cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'EOF_SRC'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/icon_bg" />
+              <foreground android:drawable="@drawable/ic_fg" />
+          </adaptive-icon>
+          EOF_SRC
+          cat > app/src/main/res/drawable/ic_fg.xml <<'EOF_SRC'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+              <!-- 휴대폰 -->
+              <path android:fillColor="#150C24"
+                  android:pathData="M45,32h18a5,5 0,0 1,5 5v34a5,5 0,0 1,-5 5h-18a5,5 0,0 1,-5 -5v-34a5,5 0,0 1,5 -5z" />
+              <!-- 음표 -->
+              <path android:fillColor="#FF3D7F"
+                  android:pathData="M51,44h8v4h-5v14a4,4 0,1 1,-3 -3.9z" />
+              <!-- 진동 물결 -->
+              <path android:strokeColor="#FFFFFF" android:strokeWidth="3" android:strokeLineCap="round"
+                  android:pathData="M33,42q-4,12 0,24 M27,38q-6,16 0,32 M75,42q4,12 0,24 M81,38q6,16 0,32" />
+          </vector>
+          EOF_SRC
+          cat > app/src/main/java/com/jangyaz/vibeplayer/Engine.java <<'EOF_SRC'
+          package com.jangyaz.vibeplayer;
+
+          import java.util.ArrayList;
+          import java.util.Arrays;
+
+          /**
+           * 노래 분석 + 진동 파형 생성기 (안드로이드 의존성 없음).
+           * 입력: 8000Hz 모노 PCM.
+           * - env   : 10ms마다 소리 크기 (저음 강조)
+           * - pitch : 20ms마다 멜로디 음높이(Hz, 0 = 없음)
+           * - beats : 박자 위치와 세기
+           * build(): 1ms 단위 진동 세기(0~255) 파형을 만들어 줌.
+           */
+          public final class Engine {
+              public static final int SR = 8000;
+              public static final int SONG = 0, FLOW = 1, DEVICE = 2;
+
+              public interface Progress { void on(float f); }
+
+              public float[] env = new float[0];
+              public float[] pitch = new float[0];
+              public float[] beatT = new float[0];
+              public float[] beatS = new float[0];
+
+              // ---------- 필터 ----------
+              static final class Biquad {
+                  double b0, b1, b2, a1, a2, x1, x2, y1, y2;
+                  static Biquad lowpass(double f, double q) { return make(f, q, true); }
+                  static Biquad highpass(double f, double q) { return make(f, q, false); }
+                  static Biquad make(double f, double q, boolean low) {
+                      Biquad b = new Biquad();
+                      double w = 2 * Math.PI * f / SR, c = Math.cos(w), al = Math.sin(w) / (2 * q), a0 = 1 + al;
+                      if (low) { b.b0 = (1 - c) / 2; b.b1 = 1 - c; b.b2 = (1 - c) / 2; }
+                      else { b.b0 = (1 + c) / 2; b.b1 = -(1 + c); b.b2 = (1 + c) / 2; }
+                      b.a1 = -2 * c; b.a2 = 1 - al;
+                      b.b0 /= a0; b.b1 /= a0; b.b2 /= a0; b.a1 /= a0; b.a2 /= a0;
+                      return b;
+                  }
+                  float run(float x) {
+                      double y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+                      x2 = x1; x1 = x; y2 = y1; y1 = y;
+                      return (float) y;
+                  }
+              }
+
+              static void normalize(float[] a) {
+                  if (a.length == 0) return;
+                  float[] s = a.clone();
+                  Arrays.sort(s);
+                  float p = s[(int) Math.min(s.length - 1, Math.floor(s.length * 0.97))];
+                  if (p <= 1e-6f) p = 1;
+                  for (int i = 0; i < a.length; i++) a[i] = Math.min(1f, a[i] / p);
+              }
+
+              // ---------- 분석 ----------
+              public void analyze(float[] x, Progress prog) {
+                  int n = x.length;
+                  // 1) 크기(env): 저음 65% + 전체 35%
+                  Biquad lp = Biquad.lowpass(160, 0.8);
+                  int hop = SR / 100; // 10ms
+                  int fn = n / hop;
+                  float[] full = new float[fn], low = new float[fn];
+                  for (int i = 0; i < fn; i++) {
+                      double a = 0, b = 0;
+                      for (int j = 0; j < hop; j++) {
+                          float v = x[i * hop + j];
+                          float w = lp.run(v);
+                          a += v * v; b += w * w;
+                      }
+                      full[i] = (float) Math.sqrt(a / hop);
+                      low[i] = (float) Math.sqrt(b / hop);
+                  }
+                  normalize(full); normalize(low);
+                  env = new float[fn];
+                  for (int i = 0; i < fn; i++) env[i] = low[i] * 0.65f + full[i] * 0.35f;
+
+                  // 2) 박자
+                  float[] flux = new float[fn];
+                  for (int i = 1; i < fn; i++)
+                      flux[i] = Math.max(0, low[i] - low[i - 1]) * 0.7f + Math.max(0, full[i] - full[i - 1]) * 0.3f;
+                  ArrayList<float[]> bl = new ArrayList<>();
+                  int last = -99;
+                  for (int i = 3; i < fn - 3; i++) {
+                      float m = 0; int c = 0;
+                      for (int k = Math.max(0, i - 30); k < Math.min(fn, i + 10); k++) { m += flux[k]; c++; }
+                      m /= Math.max(1, c);
+                      float f = flux[i];
+                      if (f > m * 1.6f + 0.02f && f >= flux[i - 1] && f >= flux[i + 1] && i - last >= 9) {
+                          float pk = 0;
+                          for (int k = i; k < Math.min(fn, i + 8); k++) pk = Math.max(pk, env[k]);
+                          bl.add(new float[]{i * 0.01f, Math.min(1f, pk)});
+                          last = i;
+                      }
+                  }
+                  beatT = new float[bl.size()]; beatS = new float[bl.size()];
+                  for (int i = 0; i < bl.size(); i++) { beatT[i] = bl.get(i)[0]; beatS[i] = bl.get(i)[1]; }
+                  if (prog != null) prog.on(0.05f);
+
+                  // 3) 멜로디 음높이 (자기상관)
+                  Biquad hp = Biquad.highpass(90, 0.7), lp2 = Biquad.lowpass(1100, 0.7);
+                  float[] y = new float[n];
+                  for (int i = 0; i < n; i++) y[i] = lp2.run(hp.run(x[i]));
+                  final int PH = 160, W = 400, MINL = 8, MAXL = 100;
+                  int pn = Math.max(0, (n - W - MAXL - 2) / PH);
+                  float[] out = new float[pn];
+                  double[] r = new double[MAXL + 2];
+                  for (int k = 0; k < pn; k++) {
+                      int o = k * PH;
+                      double e0 = 0;
+                      for (int i = 0; i < W; i++) e0 += y[o + i] * y[o + i];
+                      if (e0 < 1e-4) { out[k] = 0; continue; }
+                      for (int L = MINL - 1; L <= MAXL + 1; L++) {
+                          double s = 0;
+                          for (int i = 0; i < W; i++) s += y[o + i] * y[o + i + L];
+                          r[L] = s / e0;
+                      }
+                      int L = MINL;
+                      while (L < MAXL && r[L] > 0) L++;
+                      double best = -1; int bL = 0;
+                      for (; L <= MAXL; L++) if (r[L] > best) { best = r[L]; bL = L; }
+                      if (best > 0.45 && bL > MINL && bL < MAXL) {
+                          double a = r[bL - 1], b = r[bL], c = r[bL + 1], den = a - 2 * b + c;
+                          double d = den != 0 ? (a - c) / (2 * den) : 0;
+                          if (Math.abs(d) >= 1) d = 0;
+                          out[k] = (float) (SR / (bL + d));
+                      } else out[k] = 0;
+                      if (prog != null && k % 500 == 0) prog.on(0.05f + 0.95f * k / Math.max(1, pn));
+                  }
+                  pitch = new float[pn];
+                  for (int k = 0; k < pn; k++) {
+                      float a = k > 0 ? out[k - 1] : 0, b = out[k], c = k + 1 < pn ? out[k + 1] : 0;
+                      pitch[k] = Math.max(Math.min(a, b), Math.min(Math.max(a, b), c)); // 3개 중간값
+                  }
+                  if (prog != null) prog.on(1f);
+              }
+
+              // ---------- 조회 ----------
+              public float levelAt(long ms) {
+                  int i = (int) (ms / 10);
+                  return i >= 0 && i < env.length ? env[i] : 0;
+              }
+              public float pitchAt(long ms) {
+                  int i = (int) (ms / 20);
+                  return i >= 0 && i < pitch.length ? pitch[i] : 0;
+              }
+              /** 가장 최근 박자의 세기 (winMs 동안 줄어듦) */
+              public float beatAt(long ms, int winMs) {
+                  float t = ms / 1000f;
+                  int lo = 0, hi = beatT.length - 1, idx = -1;
+                  while (lo <= hi) { int m = (lo + hi) >>> 1; if (beatT[m] <= t) { idx = m; lo = m + 1; } else hi = m - 1; }
+                  if (idx < 0) return 0;
+                  float age = (t - beatT[idx]) * 1000f;
+                  if (age > winMs) return 0;
+                  return beatS[idx] * (1f - age / winMs);
+              }
+              public static float fold(float f) {
+                  while (f > 230) f /= 2;
+                  while (f < 90) f *= 2;
+                  return f;
+              }
+              static double onMeasure(double x, double duty) {
+                  double fl = Math.floor(x);
+                  return fl * duty + Math.min(x - fl, duty);
+              }
+
+              // ---------- 진동 파형 ----------
+              public static final class Wave {
+                  public long[] t; public int[] a; public boolean any;
+              }
+
+              /**
+               * startMs부터 lenMs 동안의 진동 파형.
+               * SONG: 모터를 멜로디 음높이로 켰다 껐다 + 세기 조절(1ms 안의 켜진 비율만큼 세기를 줘서 음정을 더 정확하게)
+               * FLOW: 노래 크기를 그대로 진동 세기로
+               */
+              public Wave build(long startMs, int lenMs, int mode, int sens, boolean ampCtl) {
+                  float th = (11 - sens) / 20f;
+                  int[] slot = new int[lenMs];
+                  double phase = 0;
+                  for (int k = 0; k < lenMs; k++) {
+                      long ms = startMs + k;
+                      float lv = levelAt(ms);
+                      int amp = 0;
+                      if (mode == SONG) {
+                          float f0 = pitchAt(ms), f = 0, st = 0;
+                          if (f0 > 0 && lv >= th * 0.5f) { f = fold(f0); st = lv; }
+                          else {
+                              float bs = beatAt(ms, 70);
+                              if (bs > th * 0.8f) { f = 70; st = bs; }
+                          }
+                          if (f > 0) {
+                              double dph = f / 1000.0, duty = 0.5;
+                              double cov = (onMeasure(phase + dph, duty) - onMeasure(phase, duty)) / dph;
+                              phase += dph;
+                              float s = Math.min(1f, (0.45f + 0.55f * st) * (0.6f + sens / 12.5f));
+                              amp = ampCtl ? (int) Math.round(255 * s * cov) : (cov >= 0.5 ? 255 : 0);
+                          } else phase = 0;
+                      } else if (mode == FLOW) {
+                          float t0 = th * 0.6f;
+                          if (lv > t0) {
+                              float s = Math.min(1f, (lv - t0) / (1 - t0) * (0.6f + sens / 12f));
+                              if (ampCtl) amp = (int) (40 + 215 * s);
+                              else amp = (ms % 20) < Math.round(s * 20) ? 255 : 0;
+                          }
+                      }
+                      slot[k] = Math.max(0, Math.min(255, amp));
+                  }
+                  // 같은 세기끼리 합치기
+                  ArrayList<long[]> seg = new ArrayList<>();
+                  boolean any = false;
+                  int k = 0;
+                  while (k < lenMs) {
+                      int v = slot[k], j = k;
+                      while (j < lenMs && slot[j] == v) j++;
+                      seg.add(new long[]{j - k, v});
+                      if (v > 0) any = true;
+                      k = j;
+                  }
+                  Wave w = new Wave();
+                  w.t = new long[seg.size()]; w.a = new int[seg.size()];
+                  for (int i = 0; i < seg.size(); i++) { w.t[i] = seg.get(i)[0]; w.a[i] = (int) seg.get(i)[1]; }
+                  w.any = any;
+                  return w;
+              }
+          }
+          EOF_SRC
+          cat > app/src/main/java/com/jangyaz/vibeplayer/Decoder.java <<'EOF_SRC'
+          package com.jangyaz.vibeplayer;
+
+          import android.content.Context;
+          import android.media.AudioFormat;
+          import android.media.MediaCodec;
+          import android.media.MediaExtractor;
+          import android.media.MediaFormat;
+          import android.net.Uri;
+
+          import java.io.IOException;
+          import java.nio.ByteBuffer;
+          import java.nio.ByteOrder;
+          import java.nio.FloatBuffer;
+          import java.nio.ShortBuffer;
+          import java.util.Arrays;
+
+          /** MP3(등 오디오 파일)를 8000Hz 모노 float 배열로 풀어 줌. */
+          public final class Decoder {
+
+              public static float[] decode(Context ctx, Uri uri, Engine.Progress prog) throws IOException {
+                  MediaExtractor ex = new MediaExtractor();
+                  ex.setDataSource(ctx, uri, null);
+                  int track = -1;
+                  MediaFormat fmt = null;
+                  for (int i = 0; i < ex.getTrackCount(); i++) {
+                      MediaFormat f = ex.getTrackFormat(i);
+                      String m = f.getString(MediaFormat.KEY_MIME);
+                      if (m != null && m.startsWith("audio/")) { track = i; fmt = f; break; }
+                  }
+                  if (track < 0) { ex.release(); throw new IOException("오디오 트랙 없음"); }
+                  ex.selectTrack(track);
+
+                  long durUs = fmt.containsKey(MediaFormat.KEY_DURATION) ? fmt.getLong(MediaFormat.KEY_DURATION) : 0;
+                  int sr = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                  int ch = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+                  int enc = AudioFormat.ENCODING_PCM_16BIT;
+
+                  float[] out = new float[(int) Math.max(Engine.SR * 10L, durUs / 1_000_000L * Engine.SR + Engine.SR * 2L)];
+                  int outN = 0;
+                  double acc = 0, pos = 0;
+                  int cnt = 0;
+
+                  MediaCodec codec = MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME));
+                  codec.configure(fmt, null, null, 0);
+                  codec.start();
+                  MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+                  boolean inDone = false, outDone = false;
+                  int guard = 0, lastPct = -1;
+                  try {
+                      while (!outDone) {
+                          if (!inDone) {
+                              int ii = codec.dequeueInputBuffer(10_000);
+                              if (ii >= 0) {
+                                  ByteBuffer b = codec.getInputBuffer(ii);
+                                  int n = b == null ? -1 : ex.readSampleData(b, 0);
+                                  if (n < 0) {
+                                      codec.queueInputBuffer(ii, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                                      inDone = true;
+                                  } else {
+                                      codec.queueInputBuffer(ii, 0, n, ex.getSampleTime(), 0);
+                                      ex.advance();
+                                  }
+                              }
+                          }
+                          int oi = codec.dequeueOutputBuffer(info, 10_000);
+                          if (oi >= 0) {
+                              guard = 0;
+                              ByteBuffer ob = codec.getOutputBuffer(oi);
+                              if (ob != null && info.size > 0) {
+                                  ob.position(info.offset);
+                                  ob.limit(info.offset + info.size);
+                                  ByteBuffer bb = ob.slice().order(ByteOrder.nativeOrder());
+                                  double step = (double) Engine.SR / sr;
+                                  if (enc == AudioFormat.ENCODING_PCM_FLOAT) {
+                                      FloatBuffer fb = bb.asFloatBuffer();
+                                      int frames = fb.remaining() / ch;
+                                      for (int f = 0; f < frames; f++) {
+                                          float s = 0;
+                                          for (int c = 0; c < ch; c++) s += fb.get();
+                                          acc += s / ch; cnt++; pos += step;
+                                          if (pos >= 1) {
+                                              if (outN >= out.length) out = Arrays.copyOf(out, out.length + Engine.SR * 30);
+                                              out[outN++] = (float) (acc / cnt); acc = 0; cnt = 0; pos -= 1;
+                                          }
+                                      }
+                                  } else {
+                                      ShortBuffer sb = bb.asShortBuffer();
+                                      int frames = sb.remaining() / ch;
+                                      for (int f = 0; f < frames; f++) {
+                                          int s = 0;
+                                          for (int c = 0; c < ch; c++) s += sb.get();
+                                          acc += s / (32768.0 * ch); cnt++; pos += step;
+                                          if (pos >= 1) {
+                                              if (outN >= out.length) out = Arrays.copyOf(out, out.length + Engine.SR * 30);
+                                              out[outN++] = (float) (acc / cnt); acc = 0; cnt = 0; pos -= 1;
+                                          }
+                                      }
+                                  }
+                              }
+                              codec.releaseOutputBuffer(oi, false);
+                              if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outDone = true;
+                              if (prog != null && durUs > 0) {
+                                  int pct = (int) Math.min(100, info.presentationTimeUs * 100 / durUs);
+                                  if (pct != lastPct) { lastPct = pct; prog.on(pct / 100f); }
+                              }
+                          } else if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                              MediaFormat of = codec.getOutputFormat();
+                              if (of.containsKey(MediaFormat.KEY_SAMPLE_RATE)) sr = of.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                              if (of.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) ch = Math.max(1, of.getInteger(MediaFormat.KEY_CHANNEL_COUNT));
+                              if (of.containsKey(MediaFormat.KEY_PCM_ENCODING)) enc = of.getInteger(MediaFormat.KEY_PCM_ENCODING);
+                          } else if (inDone && ++guard > 300) {
+                              break; // 디코더가 멈춘 경우 (3초)
+                          }
+                      }
+                  } finally {
+                      try { codec.stop(); } catch (Exception ignored) {}
+                      codec.release();
+                      ex.release();
+                  }
+                  return Arrays.copyOf(out, outN);
+              }
+          }
+          EOF_SRC
+          cat > app/src/main/java/com/jangyaz/vibeplayer/PulseView.java <<'EOF_SRC'
+          package com.jangyaz.vibeplayer;
+
+          import android.content.Context;
+          import android.graphics.Canvas;
+          import android.graphics.Paint;
+          import android.graphics.RadialGradient;
+          import android.graphics.RectF;
+          import android.graphics.Shader;
+          import android.view.View;
+
+          import java.util.Random;
+
+          /** 노래에 맞춰 흔들리는 휴대폰 그림 */
+          public final class PulseView extends View {
+              static final int PANEL = 0xFF221538, SUP = 0xFF7C4DFF, ACC = 0xFFFF3D7F, MUTE = 0xFFA796C4;
+
+              final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+              final RectF r = new RectF();
+              final Random rnd = new Random();
+              final float d;
+
+              float amp = 0;
+              final float[] bars = new float[7];
+              long ringStart = -1;
+              String label = "노래를 골라 주세요";
+              Shader glow;
+
+              public PulseView(Context c) {
+                  super(c);
+                  d = c.getResources().getDisplayMetrics().density;
+              }
+
+              public void ring() { ringStart = System.currentTimeMillis(); }
+
+              @Override
+              protected void onSizeChanged(int w, int h, int ow, int oh) {
+                  super.onSizeChanged(w, h, ow, oh);
+                  glow = new RadialGradient(w / 2f, h * 0.55f, Math.max(1, Math.min(w, h) * 0.7f),
+                          0x737C4DFF, 0x007C4DFF, Shader.TileMode.CLAMP);
+              }
+
+              @Override
+              protected void onDraw(Canvas c) {
+                  int w = getWidth(), h = getHeight();
+                  p.setStyle(Paint.Style.FILL);
+                  p.setShader(null);
+                  p.setColor(PANEL);
+                  r.set(0, 0, w, h);
+                  c.drawRoundRect(r, 28 * d, 28 * d, p);
+                  if (glow != null) { p.setShader(glow); c.drawRoundRect(r, 28 * d, 28 * d, p); p.setShader(null); }
+
+                  float cx = w / 2f, cy = h * 0.46f;
+
+                  // 박자 링
+                  if (ringStart > 0) {
+                      float age = (System.currentTimeMillis() - ringStart) / 450f;
+                      if (age < 1) {
+                          float base = Math.min(w, h) * 0.36f;
+                          p.setStyle(Paint.Style.STROKE);
+                          p.setStrokeWidth(3 * d);
+                          p.setColor(ACC);
+                          p.setAlpha((int) (230 * (1 - age)));
+                          c.drawCircle(cx, cy, base * (0.6f + 0.55f * age), p);
+                          p.setAlpha(255);
+                      }
+                  }
+
+                  // 휴대폰
+                  float ph = Math.min(h * 0.7f, 220 * d), pw = ph * 120f / 220f;
+                  float sh = amp * 6 * d;
+                  c.save();
+                  c.translate(cx + (rnd.nextFloat() - .5f) * sh, cy + (rnd.nextFloat() - .5f) * sh);
+                  c.rotate((rnd.nextFloat() - .5f) * amp * 2.4f);
+                  p.setStyle(Paint.Style.FILL);
+                  p.setColor(0xFF0D0716);
+                  r.set(-pw / 2, -ph / 2, pw / 2, ph / 2);
+                  c.drawRoundRect(r, 26 * d, 26 * d, p);
+                  p.setStyle(Paint.Style.STROKE);
+                  p.setStrokeWidth(5 * d);
+                  p.setColor(0xFF3A2A55);
+                  c.drawRoundRect(r, 26 * d, 26 * d, p);
+                  p.setStyle(Paint.Style.FILL);
+                  r.set(-17 * d, -ph / 2 + 10 * d, 17 * d, -ph / 2 + 16 * d);
+                  c.drawRoundRect(r, 4 * d, 4 * d, p);
+                  // 막대
+                  float bw = 8 * d, gap = 4 * d, bh = Math.min(90 * d, ph * 0.42f);
+                  float total = bars.length * bw + (bars.length - 1) * gap, x0 = -total / 2, by = bh / 2;
+                  p.setColor(ACC);
+                  for (int i = 0; i < bars.length; i++) {
+                      float hh = bh * (0.08f + 0.92f * bars[i]);
+                      r.set(x0 + i * (bw + gap), by - hh, x0 + i * (bw + gap) + bw, by);
+                      c.drawRoundRect(r, 4 * d, 4 * d, p);
+                  }
+                  c.restore();
+
+                  // 글씨
+                  p.setColor(MUTE);
+                  p.setTextSize(14 * d);
+                  p.setTextAlign(Paint.Align.CENTER);
+                  c.drawText(label, cx, h - 16 * d, p);
+              }
+          }
+          EOF_SRC
+          cat > app/src/main/java/com/jangyaz/vibeplayer/MainActivity.java <<'EOF_SRC'
+          package com.jangyaz.vibeplayer;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.res.ColorStateList;
+          import android.database.Cursor;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.GradientDrawable;
+          import android.media.AudioAttributes;
+          import android.media.MediaPlayer;
+          import android.media.MediaTimestamp;
+          import android.media.audiofx.HapticGenerator;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.os.VibrationAttributes;
+          import android.os.VibrationEffect;
+          import android.os.Vibrator;
+          import android.os.VibratorManager;
+          import android.provider.OpenableColumns;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.WindowManager;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.SeekBar;
+          import android.widget.Switch;
+          import android.widget.TextView;
+
+          import java.util.Locale;
+
+          public class MainActivity extends Activity {
+              static final int REQ_PICK = 7;
+              static final int BG = 0xFF150C24, PANEL = 0xFF221538, INK = 0xFFF4EEFF, MUTE = 0xFFA796C4,
+                      ACC = 0xFFFF3D7F, SUP = 0xFF7C4DFF;
+              static final int CHUNK = 1250, EVERY = 1000;
+              static final String[] NOTE = {"도", "도#", "레", "레#", "미", "파", "파#", "솔", "솔#", "라", "라#", "시"};
+
+              Engine engine;
+              MediaPlayer player;
+              Vibrator vib;
+              boolean ampCtl, hgOk;
+              Object hg; // HapticGenerator (안드로이드 12 이상)
+              int mode = Engine.SONG, sens = 7;
+              boolean sound = false, userSeeking = false, loading = false;
+              int lastBeatIdx = -1;
+
+              PulseView pulse;
+              TextView fname, cur, dur, sensLabel, motorInfo;
+              Button play;
+              SeekBar seek;
+              Button[] modeBtn = new Button[3];
+              Switch soundSw;
+              final Handler h = new Handler(Looper.getMainLooper());
+
+              // ---------- 진동 루프: 1초마다 앞으로 1.25초 분량 파형을 보냄 ----------
+              final Runnable vibLoop = new Runnable() {
+                  @Override public void run() {
+                      if (player == null || !player.isPlaying()) return;
+                      if (mode != Engine.DEVICE && engine != null && vib != null) {
+                          Engine.Wave w = engine.build(nowMs(), CHUNK, mode, sens, ampCtl);
+                          if (w.any) {
+                              try {
+                                  VibrationEffect e = VibrationEffect.createWaveform(w.t, w.a, -1);
+                                  if (Build.VERSION.SDK_INT >= 33)
+                                      vib.vibrate(e, VibrationAttributes.createForUsage(VibrationAttributes.USAGE_MEDIA));
+                                  else
+                                      vib.vibrate(e, new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_GAME).build());
+                              } catch (Exception ignored) {}
+                          } else vib.cancel();
+                      }
+                      h.postDelayed(this, EVERY);
+                  }
+              };
+
+              // ---------- 화면 갱신 ----------
+              final Runnable uiLoop = new Runnable() {
+                  @Override public void run() {
+                      updateVisual();
+                      h.postDelayed(this, 33);
+                  }
+              };
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  getWindow().setStatusBarColor(BG);
+                  getWindow().setNavigationBarColor(BG);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+                  if (Build.VERSION.SDK_INT >= 31) {
+                      VibratorManager vm = getSystemService(VibratorManager.class);
+                      vib = vm != null ? vm.getDefaultVibrator() : null;
+                  } else vib = getSystemService(Vibrator.class);
+                  ampCtl = vib != null && vib.hasAmplitudeControl();
+                  hgOk = Build.VERSION.SDK_INT >= 31 && Hg.available();
+
+                  SharedPreferences sp = getSharedPreferences("vp", MODE_PRIVATE);
+                  sens = sp.getInt("sens", 7);
+                  mode = sp.getInt("mode", Engine.SONG);
+                  sound = sp.getBoolean("sound", false);
+                  if (mode == Engine.DEVICE && !hgOk) mode = Engine.SONG;
+
+                  buildUi();
+                  h.post(uiLoop);
+
+                  Intent it = getIntent();
+                  if (it != null && Intent.ACTION_VIEW.equals(it.getAction()) && it.getData() != null) load(it.getData());
+              }
+
+              @Override
+              protected void onNewIntent(Intent it) {
+                  super.onNewIntent(it);
+                  if (it != null && it.getData() != null) load(it.getData());
+              }
+
+              // ---------- UI ----------
+              int dp(float v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+
+              TextView text(String s, float sp, int color, boolean bold) {
+                  TextView t = new TextView(this);
+                  t.setText(s);
+                  t.setTextSize(sp);
+                  t.setTextColor(color);
+                  if (bold) t.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+                  return t;
+              }
+
+              GradientDrawable round(int color, float radiusDp) {
+                  GradientDrawable g = new GradientDrawable();
+                  g.setColor(color);
+                  g.setCornerRadius(dp(radiusDp));
+                  return g;
+              }
+
+              Button button(String s, int bg, int fg) {
+                  Button bt = new Button(this);
+                  bt.setText(s);
+                  bt.setAllCaps(false);
+                  bt.setTextColor(fg);
+                  bt.setTextSize(15);
+                  bt.setBackground(round(bg, 14));
+                  bt.setStateListAnimator(null);
+                  bt.setMinHeight(dp(48));
+                  return bt;
+              }
+
+              LinearLayout.LayoutParams lp(int w, int hgt, int top) {
+                  LinearLayout.LayoutParams l = new LinearLayout.LayoutParams(w, hgt);
+                  l.topMargin = dp(top);
+                  return l;
+              }
+
+              void buildUi() {
+                  final int M = LinearLayout.LayoutParams.MATCH_PARENT, W = LinearLayout.LayoutParams.WRAP_CONTENT;
+                  ScrollView sv = new ScrollView(this);
+                  sv.setBackgroundColor(BG);
+                  sv.setFillViewport(true);
+                  LinearLayout col = new LinearLayout(this);
+                  col.setOrientation(LinearLayout.VERTICAL);
+                  col.setPadding(dp(18), dp(24), dp(18), dp(32));
+                  sv.addView(col);
+
+                  col.addView(text("진동 플레이어", 32, INK, true));
+                  col.addView(text("스위치 2 조이콘처럼, 진동 모터로 노래를 들려줘요", 15, MUTE, false), lp(M, W, 4));
+
+                  pulse = new PulseView(this);
+                  col.addView(pulse, lp(M, dp(290), 16));
+
+                  String info;
+                  if (vib == null || !vib.hasVibrator()) info = "⚠ 이 기기에는 진동 모터가 없어요";
+                  else if (ampCtl) info = "✓ 이 폰은 진동 세기 조절이 돼요 → HD 진동으로 재생";
+                  else info = "이 폰은 진동 켜기/끄기만 돼요 → 기본 진동으로 재생";
+                  motorInfo = text(info, 14, ampCtl ? 0xFF7CF0B0 : 0xFFFFD23F, false);
+                  col.addView(motorInfo, lp(M, W, 10));
+
+                  Button pick = button("＋ MP3 고르기", PANEL, INK);
+                  GradientDrawable pg = round(PANEL, 18);
+                  pg.setStroke(dp(2), SUP, dp(8), dp(6));
+                  pick.setBackground(pg);
+                  pick.setMinHeight(dp(58));
+                  pick.setOnClickListener(v -> {
+                      Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                      i.addCategory(Intent.CATEGORY_OPENABLE);
+                      i.setType("audio/*");
+                      try { startActivityForResult(i, REQ_PICK); } catch (Exception ignored) {}
+                  });
+                  col.addView(pick, lp(M, W, 14));
+                  fname = text("", 15, INK, true);
+                  fname.setGravity(Gravity.CENTER);
+                  col.addView(fname, lp(M, W, 8));
+
+                  // 조절판
+                  LinearLayout panel = new LinearLayout(this);
+                  panel.setOrientation(LinearLayout.VERTICAL);
+                  panel.setBackground(round(PANEL, 22));
+                  panel.setPadding(dp(16), dp(16), dp(16), dp(16));
+                  col.addView(panel, lp(M, W, 14));
+
+                  LinearLayout row = new LinearLayout(this);
+                  row.setGravity(Gravity.CENTER_VERTICAL);
+                  play = button("▶", ACC, 0xFFFFFFFF);
+                  play.setTextSize(24);
+                  GradientDrawable circle = new GradientDrawable();
+                  circle.setShape(GradientDrawable.OVAL);
+                  circle.setColor(ACC);
+                  play.setBackground(circle);
+                  play.setEnabled(false);
+                  play.setAlpha(0.4f);
+                  play.setOnClickListener(v -> togglePlay());
+                  row.addView(play, new LinearLayout.LayoutParams(dp(64), dp(64)));
+
+                  LinearLayout sc = new LinearLayout(this);
+                  sc.setOrientation(LinearLayout.VERTICAL);
+                  seek = new SeekBar(this);
+                  seek.setProgressTintList(ColorStateList.valueOf(ACC));
+                  seek.setThumbTintList(ColorStateList.valueOf(ACC));
+                  seek.setEnabled(false);
+                  seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      @Override public void onProgressChanged(SeekBar s, int p, boolean user) { if (user) cur.setText(fmt(p)); }
+                      @Override public void onStartTrackingTouch(SeekBar s) { userSeeking = true; }
+                      @Override public void onStopTrackingTouch(SeekBar s) {
+                          userSeeking = false;
+                          if (player != null) {
+                              player.seekTo(s.getProgress());
+                              if (player.isPlaying()) { h.removeCallbacks(vibLoop); h.postDelayed(vibLoop, 80); }
+                          }
+                      }
+                  });
+                  sc.addView(seek, new LinearLayout.LayoutParams(M, dp(36)));
+                  LinearLayout tr = new LinearLayout(this);
+                  cur = text("0:00", 13, MUTE, false);
+                  dur = text("0:00", 13, MUTE, false);
+                  dur.setGravity(Gravity.END);
+                  tr.addView(cur, new LinearLayout.LayoutParams(0, W, 1));
+                  tr.addView(dur, new LinearLayout.LayoutParams(0, W, 1));
+                  tr.setPadding(dp(14), 0, dp(14), 0);
+                  sc.addView(tr);
+                  LinearLayout.LayoutParams scl = new LinearLayout.LayoutParams(0, W, 1);
+                  scl.leftMargin = dp(8);
+                  row.addView(sc, scl);
+                  panel.addView(row);
+
+                  // 모드
+                  LinearLayout modes = new LinearLayout(this);
+                  modes.setBackground(round(BG, 16));
+                  modes.setPadding(dp(5), dp(5), dp(5), dp(5));
+                  String[] names = {"🎤 HD 노래", "🌊 강약", hgOk ? "📳 기기 변환" : "📳 기기 변환\n(미지원)"};
+                  for (int i = 0; i < 3; i++) {
+                      final int m = i;
+                      Button bt = button(names[i], BG, INK);
+                      bt.setTextSize(14);
+                      bt.setOnClickListener(v -> setMode(m));
+                      if (i == 2 && !hgOk) { bt.setEnabled(false); bt.setAlpha(0.4f); bt.setTextSize(12); }
+                      LinearLayout.LayoutParams l = new LinearLayout.LayoutParams(0, W, 1);
+                      if (i > 0) l.leftMargin = dp(6);
+                      modes.addView(bt, l);
+                      modeBtn[i] = bt;
+                  }
+                  panel.addView(modes, lp(M, W, 14));
+
+                  // 감도
+                  LinearLayout sr = new LinearLayout(this);
+                  TextView st = text("진동 세기", 15, INK, true);
+                  sensLabel = text("", 14, MUTE, false);
+                  sensLabel.setGravity(Gravity.END);
+                  sr.addView(st, new LinearLayout.LayoutParams(0, W, 1));
+                  sr.addView(sensLabel, new LinearLayout.LayoutParams(0, W, 1));
+                  panel.addView(sr, lp(M, W, 16));
+                  SeekBar sb = new SeekBar(this);
+                  sb.setMax(9);
+                  sb.setProgress(sens - 1);
+                  sb.setProgressTintList(ColorStateList.valueOf(ACC));
+                  sb.setThumbTintList(ColorStateList.valueOf(ACC));
+                  sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      @Override public void onProgressChanged(SeekBar s, int p, boolean u) { sens = p + 1; updateSensLabel(); }
+                      @Override public void onStartTrackingTouch(SeekBar s) {}
+                      @Override public void onStopTrackingTouch(SeekBar s) { save(); kickVib(); }
+                  });
+                  panel.addView(sb, new LinearLayout.LayoutParams(M, dp(40)));
+                  updateSensLabel();
+
+                  // 소리
+                  LinearLayout so = new LinearLayout(this);
+                  so.setGravity(Gravity.CENTER_VERTICAL);
+                  LinearLayout sot = new LinearLayout(this);
+                  sot.setOrientation(LinearLayout.VERTICAL);
+                  sot.addView(text("소리도 같이 듣기", 15, INK, true));
+                  sot.addView(text("끄면 진동으로만 노래가 나와요", 13, MUTE, false));
+                  so.addView(sot, new LinearLayout.LayoutParams(0, W, 1));
+                  soundSw = new Switch(this);
+                  soundSw.setChecked(sound);
+                  soundSw.setThumbTintList(ColorStateList.valueOf(0xFFFFFFFF));
+                  soundSw.setTrackTintList(new ColorStateList(
+                          new int[][]{{android.R.attr.state_checked}, {}}, new int[]{ACC, 0xFF4A3A66}));
+                  soundSw.setOnCheckedChangeListener((v, c) -> { sound = c; applyVolume(); save(); });
+                  so.addView(soundSw);
+                  panel.addView(so, lp(M, W, 14));
+
+                  TextView hint = text(
+                          "🎤 HD 노래: 진동 모터를 멜로디 음높이대로 1초에 수백 번 떨게 해서 \"웅~\" 하고 노래를 불러요. 세기 조절이 되는 폰은 1ms마다 세기를 바꿔서 음정이 더 정확해요.\n"
+                                  + "🌊 강약: 노래 크기대로 부드럽게 진동해요.\n"
+                                  + "📳 기기 변환: 안드로이드 12+ 일부 폰에 있는 '소리→진동' 기능을 그대로 써요. 소리를 켜야 잘 돼요.\n\n"
+                                  + "💡 휴대폰을 책상이나 빈 상자 위에 엎어 두면 조이콘처럼 소리가 훨씬 크게 울려요. 진동이 약하면 휴대폰 설정의 진동 세기(미디어/터치)를 올려 주세요.",
+                          13, MUTE, false);
+                  hint.setLineSpacing(0, 1.25f);
+                  col.addView(hint, lp(M, W, 16));
+
+                  setContentView(sv);
+                  refreshModeButtons();
+              }
+
+              void updateSensLabel() {
+                  sensLabel.setText(sens <= 3 ? "약하게" : sens <= 7 ? "보통" : "강하게");
+              }
+
+              void refreshModeButtons() {
+                  for (int i = 0; i < 3; i++) {
+                      boolean on = i == mode;
+                      modeBtn[i].setBackground(round(on ? SUP : BG, 12));
+                      modeBtn[i].setTextColor(on ? 0xFFFFFFFF : INK);
+                  }
+              }
+
+              void setMode(int m) {
+                  if (m == Engine.DEVICE && !hgOk) return;
+                  mode = m;
+                  refreshModeButtons();
+                  applyHg();
+                  save();
+                  kickVib();
+              }
+
+              void kickVib() {
+                  if (player != null && player.isPlaying()) {
+                      h.removeCallbacks(vibLoop);
+                      if (mode == Engine.DEVICE && vib != null) vib.cancel();
+                      h.post(vibLoop);
+                  }
+              }
+
+              void save() {
+                  getSharedPreferences("vp", MODE_PRIVATE).edit()
+                          .putInt("sens", sens).putInt("mode", mode).putBoolean("sound", sound).apply();
+              }
+
+              // ---------- 파일 ----------
+              @Override
+              protected void onActivityResult(int req, int res, Intent data) {
+                  super.onActivityResult(req, res, data);
+                  if (req == REQ_PICK && res == RESULT_OK && data != null && data.getData() != null) load(data.getData());
+              }
+
+              String nameOf(Uri uri) {
+                  try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                      if (c != null && c.moveToFirst()) return c.getString(0);
+                  } catch (Exception ignored) {}
+                  String s = uri.getLastPathSegment();
+                  return s == null ? "노래" : s;
+              }
+
+              void load(final Uri uri) {
+                  if (loading) return;
+                  loading = true;
+                  pausePlay();
+                  releasePlayer();
+                  engine = null;
+                  play.setEnabled(false);
+                  play.setAlpha(0.4f);
+                  seek.setEnabled(false);
+                  final String name = nameOf(uri);
+                  fname.setText("🎵 " + name);
+                  pulse.label = "노래 읽는 중…";
+                  new Thread(() -> {
+                      try {
+                          float[] x = Decoder.decode(this, uri, f -> runOnUiThread(() ->
+                                  pulse.label = "노래 읽는 중 " + Math.round(f * 100) + "%"));
+                          Engine e = new Engine();
+                          e.analyze(x, f -> runOnUiThread(() ->
+                                  pulse.label = "멜로디 분석 중 " + Math.round(f * 100) + "%"));
+                          runOnUiThread(() -> {
+                              loading = false;
+                              engine = e;
+                              if (preparePlayer(uri)) {
+                                  pulse.label = "▶ 를 눌러 재생하세요";
+                                  play.setEnabled(true);
+                                  play.setAlpha(1f);
+                                  seek.setEnabled(true);
+                              } else pulse.label = "이 파일은 재생할 수 없어요";
+                          });
+                      } catch (Throwable t) {
+                          runOnUiThread(() -> {
+                              loading = false;
+                              fname.setText("");
+                              pulse.label = "이 파일을 읽지 못했어요. 다른 MP3로 해 보세요";
+                          });
+                      }
+                  }).start();
+              }
+
+              boolean preparePlayer(Uri uri) {
+                  try {
+                      player = new MediaPlayer();
+                      AudioAttributes.Builder ab = new AudioAttributes.Builder()
+                              .setUsage(AudioAttributes.USAGE_MEDIA)
+                              .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC);
+                      if (Build.VERSION.SDK_INT >= 29) ab.setHapticChannelsMuted(false);
+                      player.setAudioAttributes(ab.build());
+                      player.setDataSource(this, uri);
+                      player.prepare();
+                      applyVolume();
+                      player.setOnCompletionListener(mp -> {
+                          pausePlay();
+                          pulse.label = "끝! 다시 들으려면 ▶";
+                      });
+                      seek.setMax(player.getDuration());
+                      seek.setProgress(0);
+                      dur.setText(fmt(player.getDuration()));
+                      cur.setText("0:00");
+                      applyHg();
+                      return true;
+                  } catch (Exception e) {
+                      releasePlayer();
+                      return false;
+                  }
+              }
+
+              void applyVolume() {
+                  if (player != null) {
+                      float v = sound ? 1f : 0f;
+                      player.setVolume(v, v);
+                  }
+              }
+
+              void applyHg() {
+                  if (Build.VERSION.SDK_INT < 31) return;
+                  if (mode == Engine.DEVICE && player != null && hgOk) {
+                      if (hg == null) hg = Hg.create(player.getAudioSessionId());
+                  } else if (hg != null) {
+                      Hg.release(hg);
+                      hg = null;
+                  }
+              }
+
+              // ---------- 재생 ----------
+              void togglePlay() {
+                  if (player == null) return;
+                  if (player.isPlaying()) pausePlay();
+                  else {
+                      player.start();
+                      play.setText("❚❚");
+                      h.removeCallbacks(vibLoop);
+                      h.post(vibLoop);
+                  }
+              }
+
+              void pausePlay() {
+                  h.removeCallbacks(vibLoop);
+                  if (player != null && player.isPlaying()) player.pause();
+                  if (vib != null) vib.cancel();
+                  if (play != null) play.setText("▶");
+              }
+
+              void releasePlayer() {
+                  if (hg != null && Build.VERSION.SDK_INT >= 31) { Hg.release(hg); hg = null; }
+                  if (player != null) {
+                      try { player.release(); } catch (Exception ignored) {}
+                      player = null;
+                  }
+              }
+
+              long nowMs() {
+                  int cp = player.getCurrentPosition();
+                  try {
+                      MediaTimestamp ts = player.getTimestamp();
+                      if (ts != null && ts.getMediaClockRate() > 0) {
+                          long anchorNs = Build.VERSION.SDK_INT >= 29 ? ts.getAnchorSystemNanoTime() : oldAnchor(ts);
+                          long ms = ts.getAnchorMediaTimeUs() / 1000
+                                  + (long) ((System.nanoTime() - anchorNs) / 1e6 * ts.getMediaClockRate());
+                          if (Math.abs(ms - cp) < 400) return ms;
+                      }
+                  } catch (Throwable ignored) {}
+                  return cp;
+              }
+
+              @SuppressWarnings("deprecation")
+              static long oldAnchor(MediaTimestamp ts) { return ts.getAnchorSytemNanoTime(); }
+
+              void updateVisual() {
+                  if (player != null && player.isPlaying() && engine != null) {
+                      long t = nowMs();
+                      float v = engine.levelAt(t);
+                      for (int i = 0; i < pulse.bars.length; i++) pulse.bars[i] = engine.levelAt(t - i * 30L);
+                      float th = (11 - sens) / 20f, amp;
+                      if (mode == Engine.SONG) {
+                          float f0 = engine.pitchAt(t);
+                          amp = f0 > 0 && v > th * 0.5f ? v : engine.beatAt(t, 120);
+                          if (f0 > 0 && v > th * 0.5f)
+                              pulse.label = "♪ " + noteName(f0) + " · " + Math.round(Engine.fold(f0)) + "Hz로 웅~";
+                          else pulse.label = amp > 0.05f ? "둥!" : "…";
+                      } else if (mode == Engine.FLOW) {
+                          amp = v > th * 0.6f ? v : 0;
+                          pulse.label = amp > 0.05f ? "부르르르… " + Math.round(amp * 100) + "%" : "…";
+                      } else {
+                          amp = v;
+                          pulse.label = "📳 기기가 소리를 진동으로 바꾸는 중";
+                      }
+                      pulse.amp = amp;
+                      // 박자 링
+                      float ts = t / 1000f;
+                      for (int i = Math.max(0, lastBeatIdx - 2); i < engine.beatT.length; i++) {
+                          if (engine.beatT[i] > ts) break;
+                          if (ts - engine.beatT[i] < 0.06f && i != lastBeatIdx) { lastBeatIdx = i; pulse.ring(); }
+                      }
+                      if (lastBeatIdx >= 0 && lastBeatIdx < engine.beatT.length && engine.beatT[lastBeatIdx] > ts + 1)
+                          lastBeatIdx = -1; // 뒤로 감기
+                      if (!userSeeking) seek.setProgress((int) t);
+                      cur.setText(fmt(t));
+                  } else {
+                      pulse.amp = 0;
+                      for (int i = 0; i < pulse.bars.length; i++) pulse.bars[i] *= 0.85f;
+                  }
+                  pulse.invalidate();
+              }
+
+              static String noteName(float f) {
+                  int m = (int) Math.round(12 * Math.log(f / 440.0) / Math.log(2)) + 69;
+                  return NOTE[((m % 12) + 12) % 12];
+              }
+
+              static String fmt(long ms) {
+                  long s = Math.max(0, ms / 1000);
+                  return String.format(Locale.US, "%d:%02d", s / 60, s % 60);
+              }
+
+              // ---------- 생명주기 ----------
+              @Override
+              protected void onStop() {
+                  super.onStop();
+                  pausePlay();
+              }
+
+              @Override
+              protected void onDestroy() {
+                  super.onDestroy();
+                  h.removeCallbacksAndMessages(null);
+                  if (vib != null) vib.cancel();
+                  releasePlayer();
+              }
+
+              /** 안드로이드 12 이상에서만 불러오는 HapticGenerator 도우미 */
+              static final class Hg {
+                  static boolean available() {
+                      try { return HapticGenerator.isAvailable(); } catch (Throwable t) { return false; }
+                  }
+                  static Object create(int session) {
+                      try {
+                          HapticGenerator g = HapticGenerator.create(session);
+                          g.setEnabled(true);
+                          return g;
+                      } catch (Throwable t) { return null; }
+                  }
+                  static void release(Object o) {
+                      try { ((HapticGenerator) o).release(); } catch (Throwable ignored) {}
+                  }
+              }
+          }
+          EOF_SRC
+          find . -type f | sort
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build APK
+        working-directory: src
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Rename APK
+        run: cp src/app/build/outputs/apk/debug/app-debug.apk VibePlayer.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VibePlayer-apk
+          path: VibePlayer.apk
+
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.${{ github.run_number }}
+          name: VibePlayer v1.${{ github.run_number }}
+          files: VibePlayer.apk
+          make_latest: true
