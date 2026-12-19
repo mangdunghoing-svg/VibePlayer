@@ -1,82 +1,49 @@
 package com.jangyaz.vibeplayer;
 
+import android.Manifest;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.database.Cursor;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
-import android.media.AudioAttributes;
-import android.media.MediaPlayer;
-import android.media.MediaTimestamp;
-import android.media.audiofx.HapticGenerator;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.VibrationAttributes;
-import android.os.VibrationEffect;
-import android.os.Vibrator;
-import android.os.VibratorManager;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.view.Gravity;
-import android.view.View;
-import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.Switch;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.util.Locale;
 
-public class MainActivity extends Activity {
-    static final int REQ_PICK = 7;
+public class MainActivity extends Activity implements Core.Listener {
+    static final int REQ_PICK = 7, REQ_PHONE = 8, REQ_NOTI = 9;
     static final int BG = 0xFF150C24, PANEL = 0xFF221538, INK = 0xFFF4EEFF, MUTE = 0xFFA796C4,
             ACC = 0xFFFF3D7F, SUP = 0xFF7C4DFF;
-    static final int CHUNK = 2600, EVERY = 2000;
     static final String[] NOTE = {"도", "도#", "레", "레#", "미", "파", "파#", "솔", "솔#", "라", "라#", "시"};
 
-    Engine engine;
-    MediaPlayer player;
-    Vibrator vib;
-    boolean ampCtl, hgOk;
-    Object hg; // HapticGenerator (안드로이드 12 이상)
-    int mode = Engine.SONG, sens = 10;
-    boolean sound = false, userSeeking = false, loading = false;
+    Core core;
     int lastBeatIdx = -1;
+    boolean userSeeking = false, pendingRing = false;
 
     PulseView pulse;
-    TextView fname, cur, dur, sensLabel, motorInfo;
-    Button play;
-    SeekBar seek;
+    TextView fname, cur, dur, sensLabel, motorInfo, ringStatus, offLabel;
+    Button play, ringSet;
+    SeekBar seek, offBar;
     Button[] modeBtn = new Button[3];
-    Switch soundSw;
+    Switch soundSw, ringSw;
     final Handler h = new Handler(Looper.getMainLooper());
-
-    // ---------- 진동 루프: 2초마다 앞으로 2.6초 분량 파형을 보냄 (끊김 최소화) ----------
-    final Runnable vibLoop = new Runnable() {
-        @Override public void run() {
-            if (player == null || !player.isPlaying()) return;
-            if (mode != Engine.DEVICE && engine != null && vib != null) {
-                Engine.Wave w = engine.build(nowMs(), CHUNK, mode, sens, ampCtl);
-                if (w.any) {
-                    try {
-                        VibrationEffect e = VibrationEffect.createWaveform(w.t, w.a, -1);
-                        if (Build.VERSION.SDK_INT >= 33)
-                            vib.vibrate(e, VibrationAttributes.createForUsage(VibrationAttributes.USAGE_MEDIA));
-                        else
-                            vib.vibrate(e, new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_GAME).build());
-                    } catch (Exception ignored) {}
-                } else vib.cancel();
-            }
-            h.postDelayed(this, EVERY);
-        }
-    };
 
     // ---------- 화면 갱신 ----------
     final Runnable uiLoop = new Runnable() {
@@ -91,32 +58,42 @@ public class MainActivity extends Activity {
         super.onCreate(b);
         getWindow().setStatusBarColor(BG);
         getWindow().setNavigationBarColor(BG);
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-
-        if (Build.VERSION.SDK_INT >= 31) {
-            VibratorManager vm = getSystemService(VibratorManager.class);
-            vib = vm != null ? vm.getDefaultVibrator() : null;
-        } else vib = getSystemService(Vibrator.class);
-        ampCtl = vib != null && vib.hasAmplitudeControl();
-        hgOk = Build.VERSION.SDK_INT >= 31 && Hg.available();
-
-        SharedPreferences sp = getSharedPreferences("vp", MODE_PRIVATE);
-        sens = sp.getInt("sens3", 10);
-        mode = sp.getInt("mode", Engine.SONG);
-        sound = sp.getBoolean("sound", false);
-        if (mode == Engine.DEVICE && !hgOk) mode = Engine.SONG;
-
+        core = Core.get(this);
+        core.listener = this;
         buildUi();
+        onChanged();
+        refreshRing();
         h.post(uiLoop);
 
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTI);
+
         Intent it = getIntent();
-        if (it != null && Intent.ACTION_VIEW.equals(it.getAction()) && it.getData() != null) load(it.getData());
+        if (it != null && Intent.ACTION_VIEW.equals(it.getAction()) && it.getData() != null)
+            core.load(it.getData(), nameOf(it.getData()));
     }
 
     @Override
     protected void onNewIntent(Intent it) {
         super.onNewIntent(it);
-        if (it != null && it.getData() != null) load(it.getData());
+        if (it != null && it.getData() != null) core.load(it.getData(), nameOf(it.getData()));
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        core.listener = this;
+        onChanged();
+        refreshRing();
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        h.removeCallbacksAndMessages(null);
+        if (core.listener == this) core.listener = null;
+        // 재생은 멈추지 않음 → 백그라운드에서 계속
     }
 
     // ---------- UI ----------
@@ -156,6 +133,16 @@ public class MainActivity extends Activity {
         return l;
     }
 
+    LinearLayout panel() {
+        LinearLayout p = new LinearLayout(this);
+        p.setOrientation(LinearLayout.VERTICAL);
+        p.setBackground(round(PANEL, 22));
+        p.setPadding(dp(16), dp(16), dp(16), dp(16));
+        return p;
+    }
+
+    void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_LONG).show(); }
+
     void buildUi() {
         final int M = LinearLayout.LayoutParams.MATCH_PARENT, W = LinearLayout.LayoutParams.WRAP_CONTENT;
         ScrollView sv = new ScrollView(this);
@@ -173,13 +160,13 @@ public class MainActivity extends Activity {
         col.addView(pulse, lp(M, dp(290), 16));
 
         String info;
-        if (vib == null || !vib.hasVibrator()) info = "⚠ 이 기기에는 진동 모터가 없어요";
-        else if (ampCtl) info = "✓ 이 폰은 진동 세기 조절이 돼요 → HD 진동으로 재생";
+        if (core.vib == null || !core.vib.hasVibrator()) info = "⚠ 이 기기에는 진동 모터가 없어요";
+        else if (core.ampCtl) info = "✓ 이 폰은 진동 세기 조절이 돼요 → HD 진동으로 재생";
         else info = "이 폰은 진동 켜기/끄기만 돼요 → 기본 진동으로 재생";
-        motorInfo = text(info, 14, ampCtl ? 0xFF7CF0B0 : 0xFFFFD23F, false);
+        motorInfo = text(info, 14, core.ampCtl ? 0xFF7CF0B0 : 0xFFFFD23F, false);
         col.addView(motorInfo, lp(M, W, 10));
 
-        Button vset = button("📳 휴대폰 진동 세기 설정 열기 → '미디어'를 끝까지", PANEL, INK);
+        Button vset = button("📳 휴대폰 진동 세기 설정 열기 → '미디어'·'전화'를 끝까지", PANEL, INK);
         vset.setTextSize(13);
         vset.setOnClickListener(v -> {
             try { startActivity(new Intent(Settings.ACTION_SOUND_SETTINGS)); }
@@ -203,11 +190,8 @@ public class MainActivity extends Activity {
         fname.setGravity(Gravity.CENTER);
         col.addView(fname, lp(M, W, 8));
 
-        // 조절판
-        LinearLayout panel = new LinearLayout(this);
-        panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setBackground(round(PANEL, 22));
-        panel.setPadding(dp(16), dp(16), dp(16), dp(16));
+        // ---------- 재생 조절판 ----------
+        LinearLayout panel = panel();
         col.addView(panel, lp(M, W, 14));
 
         LinearLayout row = new LinearLayout(this);
@@ -218,9 +202,7 @@ public class MainActivity extends Activity {
         circle.setShape(GradientDrawable.OVAL);
         circle.setColor(ACC);
         play.setBackground(circle);
-        play.setEnabled(false);
-        play.setAlpha(0.4f);
-        play.setOnClickListener(v -> togglePlay());
+        play.setOnClickListener(v -> core.toggle());
         row.addView(play, new LinearLayout.LayoutParams(dp(64), dp(64)));
 
         LinearLayout sc = new LinearLayout(this);
@@ -228,17 +210,10 @@ public class MainActivity extends Activity {
         seek = new SeekBar(this);
         seek.setProgressTintList(ColorStateList.valueOf(ACC));
         seek.setThumbTintList(ColorStateList.valueOf(ACC));
-        seek.setEnabled(false);
         seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar s, int p, boolean user) { if (user) cur.setText(fmt(p)); }
             @Override public void onStartTrackingTouch(SeekBar s) { userSeeking = true; }
-            @Override public void onStopTrackingTouch(SeekBar s) {
-                userSeeking = false;
-                if (player != null) {
-                    player.seekTo(s.getProgress());
-                    if (player.isPlaying()) { h.removeCallbacks(vibLoop); h.postDelayed(vibLoop, 80); }
-                }
-            }
+            @Override public void onStopTrackingTouch(SeekBar s) { userSeeking = false; core.seek(s.getProgress()); }
         });
         sc.addView(seek, new LinearLayout.LayoutParams(M, dp(36)));
         LinearLayout tr = new LinearLayout(this);
@@ -258,13 +233,13 @@ public class MainActivity extends Activity {
         LinearLayout modes = new LinearLayout(this);
         modes.setBackground(round(BG, 16));
         modes.setPadding(dp(5), dp(5), dp(5), dp(5));
-        String[] names = {"🎤 HD 노래", "🌊 강약", hgOk ? "📳 기기 변환" : "📳 기기 변환\n(미지원)"};
+        String[] names = {"🎤 HD 노래", "🌊 강약", core.hgOk ? "📳 기기 변환" : "📳 기기 변환\n(미지원)"};
         for (int i = 0; i < 3; i++) {
             final int m = i;
             Button bt = button(names[i], BG, INK);
             bt.setTextSize(14);
-            bt.setOnClickListener(v -> setMode(m));
-            if (i == 2 && !hgOk) { bt.setEnabled(false); bt.setAlpha(0.4f); bt.setTextSize(12); }
+            bt.setOnClickListener(v -> core.setMode(m));
+            if (i == 2 && !core.hgOk) { bt.setEnabled(false); bt.setAlpha(0.4f); bt.setTextSize(12); }
             LinearLayout.LayoutParams l = new LinearLayout.LayoutParams(0, W, 1);
             if (i > 0) l.leftMargin = dp(6);
             modes.addView(bt, l);
@@ -272,7 +247,7 @@ public class MainActivity extends Activity {
         }
         panel.addView(modes, lp(M, W, 14));
 
-        // 감도
+        // 진동 세기
         LinearLayout sr = new LinearLayout(this);
         TextView st = text("진동 세기", 15, INK, true);
         sensLabel = text("", 14, MUTE, false);
@@ -282,13 +257,13 @@ public class MainActivity extends Activity {
         panel.addView(sr, lp(M, W, 16));
         SeekBar sb = new SeekBar(this);
         sb.setMax(9);
-        sb.setProgress(sens - 1);
+        sb.setProgress(core.sens - 1);
         sb.setProgressTintList(ColorStateList.valueOf(ACC));
         sb.setThumbTintList(ColorStateList.valueOf(ACC));
         sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override public void onProgressChanged(SeekBar s, int p, boolean u) { sens = p + 1; updateSensLabel(); }
+            @Override public void onProgressChanged(SeekBar s, int p, boolean u) { core.sens = p + 1; updateSensLabel(); }
             @Override public void onStartTrackingTouch(SeekBar s) {}
-            @Override public void onStopTrackingTouch(SeekBar s) { save(); kickVib(); }
+            @Override public void onStopTrackingTouch(SeekBar s) { core.setSens(s.getProgress() + 1); }
         });
         panel.addView(sb, new LinearLayout.LayoutParams(M, dp(40)));
         updateSensLabel();
@@ -302,67 +277,200 @@ public class MainActivity extends Activity {
         sot.addView(text("끄면 진동으로만 노래가 나와요", 13, MUTE, false));
         so.addView(sot, new LinearLayout.LayoutParams(0, W, 1));
         soundSw = new Switch(this);
-        soundSw.setChecked(sound);
-        soundSw.setThumbTintList(ColorStateList.valueOf(0xFFFFFFFF));
-        soundSw.setTrackTintList(new ColorStateList(
-                new int[][]{{android.R.attr.state_checked}, {}}, new int[]{ACC, 0xFF4A3A66}));
-        soundSw.setOnCheckedChangeListener((v, c) -> { sound = c; applyVolume(); save(); });
+        soundSw.setChecked(core.sound);
+        tint(soundSw);
+        soundSw.setOnCheckedChangeListener((v, c) -> core.setSound(c));
         so.addView(soundSw);
         panel.addView(so, lp(M, W, 14));
+
+        panel.addView(text("🔒 앱을 나가거나 화면을 꺼도 계속 재생돼요. 알림에서 일시정지·끄기를 할 수 있어요.", 13, MUTE, false), lp(M, W, 12));
+
+        // ---------- 벨소리 진동 ----------
+        LinearLayout rp = panel();
+        col.addView(rp, lp(M, W, 14));
+        rp.addView(text("📞 전화 벨소리 진동", 18, INK, true));
+        rp.addView(text("지금 고른 노래를 전화 벨소리로 정하고, 전화가 오면 그 노래 박자에 맞춰 진동해요.", 13, MUTE, false), lp(M, W, 4));
+        ringSet = button("이 노래를 벨소리로 + 진동 맞추기", SUP, 0xFFFFFFFF);
+        ringSet.setOnClickListener(v -> startRingSetup());
+        rp.addView(ringSet, lp(M, W, 12));
+        ringStatus = text("", 14, INK, false);
+        rp.addView(ringStatus, lp(M, W, 10));
+
+        LinearLayout rr = new LinearLayout(this);
+        rr.setGravity(Gravity.CENTER_VERTICAL);
+        rr.addView(text("전화 올 때 노래 진동", 15, INK, true), new LinearLayout.LayoutParams(0, W, 1));
+        ringSw = new Switch(this);
+        tint(ringSw);
+        ringSw.setOnCheckedChangeListener((v, c) -> {
+            core.prefs().edit().putBoolean("ringOn", c).apply();
+            if (c && core.prefs().getString("ringName", null) == null) toast("먼저 '이 노래를 벨소리로'를 눌러 주세요");
+        });
+        rr.addView(ringSw);
+        rp.addView(rr, lp(M, W, 10));
+
+        LinearLayout orow = new LinearLayout(this);
+        orow.addView(text("진동 타이밍", 15, INK, true), new LinearLayout.LayoutParams(0, W, 1));
+        offLabel = text("", 14, MUTE, false);
+        offLabel.setGravity(Gravity.END);
+        orow.addView(offLabel, new LinearLayout.LayoutParams(0, W, 1));
+        rp.addView(orow, lp(M, W, 12));
+        offBar = new SeekBar(this);
+        offBar.setMax(20);
+        offBar.setProgressTintList(ColorStateList.valueOf(ACC));
+        offBar.setThumbTintList(ColorStateList.valueOf(ACC));
+        offBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar s, int p, boolean u) {
+                int off = (p - 10) * 100;
+                offLabel.setText(offText(off));
+                if (u) core.prefs().edit().putInt("ringOffset", off).apply();
+            }
+            @Override public void onStartTrackingTouch(SeekBar s) {}
+            @Override public void onStopTrackingTouch(SeekBar s) {}
+        });
+        rp.addView(offBar, new LinearLayout.LayoutParams(M, dp(40)));
+
+        TextView rh = text(
+                "💡 벨소리가 진동보다 늦게 들리면 타이밍을 + 쪽으로, 빠르면 - 쪽으로 옮겨 주세요.\n"
+                        + "💡 전화 진동 세기는 휴대폰 설정 → 소리 및 진동 → 진동 세기 → '전화'에서 올려 주세요. 무음 모드에서는 진동하지 않아요.\n"
+                        + "💡 휴대폰 설정 → 애플리케이션 → 진동 플레이어 → 배터리 → '제한 없음'으로 해 두면 전화 올 때 더 확실하게 작동해요.",
+                13, MUTE, false);
+        rh.setLineSpacing(0, 1.25f);
+        rp.addView(rh, lp(M, W, 8));
 
         TextView hint = text(
                 "🎤 HD 노래: 모터를 계속 세게 돌리면서 멜로디 음높이대로 세기를 출렁여서 \"웅~\" 하고 노래를 불러요.\n"
                         + "🌊 강약: 음정 없이 노래 크기대로 제일 세고 부드럽게 진동해요.\n"
                         + "진동 세기를 끝까지(최대) 올리면 소리가 나는 동안 휴대폰이 낼 수 있는 최대 세기로 진동해요.\n"
                         + "📳 기기 변환: 안드로이드 12+ 일부 폰에 있는 '소리→진동' 기능을 그대로 써요. 소리를 켜야 잘 돼요.\n\n"
-                        + "💡 휴대폰을 책상이나 빈 상자 위에 엎어 두면 조이콘처럼 소리가 훨씬 크게 울려요. 진동이 약하면 휴대폰 설정의 진동 세기(미디어/터치)를 올려 주세요.",
+                        + "💡 휴대폰을 책상이나 빈 상자 위에 엎어 두면 조이콘처럼 소리가 훨씬 크게 울려요.",
                 13, MUTE, false);
         hint.setLineSpacing(0, 1.25f);
         col.addView(hint, lp(M, W, 16));
 
         setContentView(sv);
-        refreshModeButtons();
+    }
+
+    void tint(Switch s) {
+        s.setThumbTintList(ColorStateList.valueOf(0xFFFFFFFF));
+        s.setTrackTintList(new ColorStateList(
+                new int[][]{{android.R.attr.state_checked}, {}}, new int[]{ACC, 0xFF4A3A66}));
+    }
+
+    static String offText(int off) {
+        if (off == 0) return "딱 맞춤 (0초)";
+        return String.format(Locale.US, "%s%.1f초 %s", off > 0 ? "+" : "-", Math.abs(off) / 1000f, off > 0 ? "늦게" : "빨리");
     }
 
     void updateSensLabel() {
-        sensLabel.setText(sens >= 10 ? "최대 💥" : sens <= 3 ? "약하게" : sens <= 7 ? "보통" : "강하게");
+        int s = core.sens;
+        sensLabel.setText(s >= 10 ? "최대 💥" : s <= 3 ? "약하게" : s <= 7 ? "보통" : "강하게");
     }
 
     void refreshModeButtons() {
         for (int i = 0; i < 3; i++) {
-            boolean on = i == mode;
+            boolean on = i == core.mode;
             modeBtn[i].setBackground(round(on ? SUP : BG, 12));
             modeBtn[i].setTextColor(on ? 0xFFFFFFFF : INK);
         }
     }
 
-    void setMode(int m) {
-        if (m == Engine.DEVICE && !hgOk) return;
-        mode = m;
+    @Override
+    public void onChanged() {
+        boolean ready = core.player != null && !core.loading;
+        play.setEnabled(ready);
+        play.setAlpha(ready ? 1f : 0.4f);
+        play.setText(core.isPlaying() ? "❚❚" : "▶");
+        seek.setEnabled(ready);
+        if (ready) {
+            int d = core.duration();
+            seek.setMax(d);
+            dur.setText(fmt(d));
+        }
+        fname.setText(core.name != null ? "🎵 " + core.name : "");
+        if (!core.isPlaying()) pulse.label = core.label;
         refreshModeButtons();
-        applyHg();
-        save();
-        kickVib();
+        boolean canRing = core.engine != null && core.uri != null && !core.loading;
+        ringSet.setEnabled(canRing);
+        ringSet.setAlpha(canRing ? 1f : 0.4f);
     }
 
-    void kickVib() {
-        if (player != null && player.isPlaying()) {
-            h.removeCallbacks(vibLoop);
-            if (mode == Engine.DEVICE && vib != null) vib.cancel();
-            h.post(vibLoop);
+    void refreshRing() {
+        SharedPreferences sp = core.prefs();
+        String rn = sp.getString("ringName", null);
+        ringStatus.setText(rn == null ? "지금 벨소리: 아직 없음" : "지금 벨소리: 🎵 " + rn);
+        ringSw.setChecked(sp.getBoolean("ringOn", false));
+        int off = sp.getInt("ringOffset", 0);
+        offBar.setProgress(Math.max(0, Math.min(20, off / 100 + 10)));
+        offLabel.setText(offText(off));
+    }
+
+    // ---------- 벨소리 설정 ----------
+    void startRingSetup() {
+        if (core.engine == null || core.uri == null) { toast("먼저 MP3를 골라 주세요"); return; }
+        if (Build.VERSION.SDK_INT < 29) { toast("안드로이드 10 이상에서만 돼요"); return; }
+        if (!Settings.System.canWrite(this)) {
+            toast("'시스템 설정 변경'을 허용한 뒤, 돌아와서 다시 눌러 주세요");
+            try {
+                startActivity(new Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:" + getPackageName())));
+            } catch (Exception ignored) {}
+            return;
+        }
+        if (checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
+            pendingRing = true;
+            requestPermissions(new String[]{Manifest.permission.READ_PHONE_STATE}, REQ_PHONE);
+            return;
+        }
+        doRingSetup();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int req, String[] perms, int[] res) {
+        super.onRequestPermissionsResult(req, perms, res);
+        if (req == REQ_PHONE && pendingRing) {
+            pendingRing = false;
+            if (res.length > 0 && res[0] == PackageManager.PERMISSION_GRANTED) doRingSetup();
+            else toast("'전화' 권한이 있어야 전화 올 때 진동할 수 있어요");
         }
     }
 
-    void save() {
-        getSharedPreferences("vp", MODE_PRIVATE).edit()
-                .putInt("sens3", sens).putInt("mode", mode).putBoolean("sound", sound).apply();
+    void doRingSetup() {
+        ringSet.setEnabled(false);
+        ringStatus.setText("벨소리 만드는 중…");
+        final Engine e = core.engine;
+        final Uri u = core.uri;
+        final String nm = core.name;
+        final int s = core.sens;
+        final boolean amp = core.ampCtl;
+        new Thread(() -> {
+            try {
+                Ring.setup(getApplicationContext(), u, nm, e, s, amp);
+                runOnUiThread(() -> {
+                    onChanged();
+                    refreshRing();
+                    toast("벨소리로 설정했어요! 전화가 오면 노래에 맞춰 진동해요 📞");
+                });
+            } catch (Exception ex) {
+                final String msg = ex.getMessage();
+                runOnUiThread(() -> {
+                    onChanged();
+                    refreshRing();
+                    toast("벨소리 설정 실패: " + msg);
+                });
+            }
+        }).start();
     }
 
     // ---------- 파일 ----------
     @Override
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
-        if (req == REQ_PICK && res == RESULT_OK && data != null && data.getData() != null) load(data.getData());
+        if (req == REQ_PICK && res == RESULT_OK && data != null && data.getData() != null) {
+            Uri u = data.getData();
+            try {
+                getContentResolver().takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (Exception ignored) {}
+            core.load(u, nameOf(u));
+        }
     }
 
     String nameOf(Uri uri) {
@@ -373,152 +481,26 @@ public class MainActivity extends Activity {
         return s == null ? "노래" : s;
     }
 
-    void load(final Uri uri) {
-        if (loading) return;
-        loading = true;
-        pausePlay();
-        releasePlayer();
-        engine = null;
-        play.setEnabled(false);
-        play.setAlpha(0.4f);
-        seek.setEnabled(false);
-        final String name = nameOf(uri);
-        fname.setText("🎵 " + name);
-        pulse.label = "노래 읽는 중…";
-        new Thread(() -> {
-            try {
-                float[] x = Decoder.decode(this, uri, f -> runOnUiThread(() ->
-                        pulse.label = "노래 읽는 중 " + Math.round(f * 100) + "%"));
-                Engine e = new Engine();
-                e.analyze(x, f -> runOnUiThread(() ->
-                        pulse.label = "멜로디 분석 중 " + Math.round(f * 100) + "%"));
-                runOnUiThread(() -> {
-                    loading = false;
-                    engine = e;
-                    if (preparePlayer(uri)) {
-                        pulse.label = "▶ 를 눌러 재생하세요";
-                        play.setEnabled(true);
-                        play.setAlpha(1f);
-                        seek.setEnabled(true);
-                    } else pulse.label = "이 파일은 재생할 수 없어요";
-                });
-            } catch (Throwable t) {
-                runOnUiThread(() -> {
-                    loading = false;
-                    fname.setText("");
-                    pulse.label = "이 파일을 읽지 못했어요. 다른 MP3로 해 보세요";
-                });
-            }
-        }).start();
-    }
-
-    boolean preparePlayer(Uri uri) {
-        try {
-            player = new MediaPlayer();
-            AudioAttributes.Builder ab = new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC);
-            if (Build.VERSION.SDK_INT >= 29) ab.setHapticChannelsMuted(false);
-            player.setAudioAttributes(ab.build());
-            player.setDataSource(this, uri);
-            player.prepare();
-            applyVolume();
-            player.setOnCompletionListener(mp -> {
-                pausePlay();
-                pulse.label = "끝! 다시 들으려면 ▶";
-            });
-            seek.setMax(player.getDuration());
-            seek.setProgress(0);
-            dur.setText(fmt(player.getDuration()));
-            cur.setText("0:00");
-            applyHg();
-            return true;
-        } catch (Exception e) {
-            releasePlayer();
-            return false;
-        }
-    }
-
-    void applyVolume() {
-        if (player != null) {
-            float v = sound ? 1f : 0f;
-            player.setVolume(v, v);
-        }
-    }
-
-    void applyHg() {
-        if (Build.VERSION.SDK_INT < 31) return;
-        if (mode == Engine.DEVICE && player != null && hgOk) {
-            if (hg == null) hg = Hg.create(player.getAudioSessionId());
-        } else if (hg != null) {
-            Hg.release(hg);
-            hg = null;
-        }
-    }
-
-    // ---------- 재생 ----------
-    void togglePlay() {
-        if (player == null) return;
-        if (player.isPlaying()) pausePlay();
-        else {
-            player.start();
-            play.setText("❚❚");
-            h.removeCallbacks(vibLoop);
-            h.post(vibLoop);
-        }
-    }
-
-    void pausePlay() {
-        h.removeCallbacks(vibLoop);
-        if (player != null && player.isPlaying()) player.pause();
-        if (vib != null) vib.cancel();
-        if (play != null) play.setText("▶");
-    }
-
-    void releasePlayer() {
-        if (hg != null && Build.VERSION.SDK_INT >= 31) { Hg.release(hg); hg = null; }
-        if (player != null) {
-            try { player.release(); } catch (Exception ignored) {}
-            player = null;
-        }
-    }
-
-    long nowMs() {
-        int cp = player.getCurrentPosition();
-        try {
-            MediaTimestamp ts = player.getTimestamp();
-            if (ts != null && ts.getMediaClockRate() > 0) {
-                long anchorNs = Build.VERSION.SDK_INT >= 29 ? ts.getAnchorSystemNanoTime() : oldAnchor(ts);
-                long ms = ts.getAnchorMediaTimeUs() / 1000
-                        + (long) ((System.nanoTime() - anchorNs) / 1e6 * ts.getMediaClockRate());
-                if (Math.abs(ms - cp) < 400) return ms;
-            }
-        } catch (Throwable ignored) {}
-        return cp;
-    }
-
-    @SuppressWarnings("deprecation")
-    static long oldAnchor(MediaTimestamp ts) { return ts.getAnchorSytemNanoTime(); }
-
+    // ---------- 그림 ----------
     void updateVisual() {
-        if (player != null && player.isPlaying() && engine != null) {
-            long t = nowMs();
+        Engine engine = core.engine;
+        if (core.isPlaying() && engine != null) {
+            long t = core.nowMs();
             float v = engine.levelAt(t);
             for (int i = 0; i < pulse.bars.length; i++) pulse.bars[i] = engine.levelAt(t - i * 30L);
             float amp = Math.max(v > 0.04f ? (float) Math.sqrt(v) : 0, engine.beatAt(t, 120));
-            if (mode == Engine.SONG) {
+            if (core.mode == Engine.SONG) {
                 float f0 = engine.pitchAt(t);
                 if (f0 > 0 && v > 0.04f)
                     pulse.label = "♪ " + noteName(f0) + " · " + Math.round(Engine.fold(f0)) + "Hz로 웅~";
                 else pulse.label = amp > 0.05f ? "부우웅~" : "…";
-            } else if (mode == Engine.FLOW) {
+            } else if (core.mode == Engine.FLOW) {
                 pulse.label = amp > 0.05f ? "부르르르… " + Math.round(amp * 100) + "%" : "…";
             } else {
                 amp = v;
                 pulse.label = "📳 기기가 소리를 진동으로 바꾸는 중";
             }
             pulse.amp = amp;
-            // 박자 링
             float ts = t / 1000f;
             for (int i = Math.max(0, lastBeatIdx - 2); i < engine.beatT.length; i++) {
                 if (engine.beatT[i] > ts) break;
@@ -528,9 +510,11 @@ public class MainActivity extends Activity {
                 lastBeatIdx = -1; // 뒤로 감기
             if (!userSeeking) seek.setProgress((int) t);
             cur.setText(fmt(t));
+            if (!"❚❚".contentEquals(play.getText())) play.setText("❚❚");
         } else {
             pulse.amp = 0;
             for (int i = 0; i < pulse.bars.length; i++) pulse.bars[i] *= 0.85f;
+            if (core.player != null && !"▶".contentEquals(play.getText())) play.setText("▶");
         }
         pulse.invalidate();
     }
@@ -543,37 +527,5 @@ public class MainActivity extends Activity {
     static String fmt(long ms) {
         long s = Math.max(0, ms / 1000);
         return String.format(Locale.US, "%d:%02d", s / 60, s % 60);
-    }
-
-    // ---------- 생명주기 ----------
-    @Override
-    protected void onStop() {
-        super.onStop();
-        pausePlay();
-    }
-
-    @Override
-    protected void onDestroy() {
-        super.onDestroy();
-        h.removeCallbacksAndMessages(null);
-        if (vib != null) vib.cancel();
-        releasePlayer();
-    }
-
-    /** 안드로이드 12 이상에서만 불러오는 HapticGenerator 도우미 */
-    static final class Hg {
-        static boolean available() {
-            try { return HapticGenerator.isAvailable(); } catch (Throwable t) { return false; }
-        }
-        static Object create(int session) {
-            try {
-                HapticGenerator g = HapticGenerator.create(session);
-                g.setEnabled(true);
-                return g;
-            } catch (Throwable t) { return null; }
-        }
-        static void release(Object o) {
-            try { ((HapticGenerator) o).release(); } catch (Throwable ignored) {}
-        }
     }
 }
