@@ -17,6 +17,8 @@ import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.os.VibratorManager;
 
+import java.io.File;
+
 /** 재생과 진동을 맡는 곳. 화면을 꺼도(백그라운드) 계속 돌아가도록 앱 전체에서 하나만 씀. */
 public final class Core {
     static Core I;
@@ -43,11 +45,20 @@ public final class Core {
     String label = "노래를 골라 주세요";
     Listener listener;
 
+    // ---------- 보컬 변환: 노래에서 뽑은 보컬만 따로 틀고, 기기 변환(HapticGenerator)이 그걸 진동으로 바꿈 ----------
+    MediaPlayer vplayer;
+    Object vhg;
+    boolean vocalBusy;
+    String vocalMsg = "";
+    int vocalSkip;
+    Uri vocalFail;
+
     // ---------- 진동 루프: 2초마다 앞으로 2.6초 분량 파형을 보냄 ----------
     final Runnable vibLoop = new Runnable() {
         @Override public void run() {
             if (!isPlaying()) return;
-            if (mode != Engine.DEVICE && engine != null && vib != null) {
+            if (mode == Engine.VOCAL) syncVocal();
+            else if (mode != Engine.DEVICE && engine != null && vib != null) {
                 Engine.Wave w = engine.build(nowMs(), CHUNK, mode, sens, ampCtl);
                 if (w.any) {
                     try {
@@ -75,7 +86,7 @@ public final class Core {
         sens = sp.getInt("sens3", 10);
         mode = sp.getInt("mode", Engine.SONG);
         sound = sp.getBoolean("sound", false);
-        if (mode == Engine.DEVICE && !hgOk) mode = Engine.SONG;
+        if ((mode == Engine.DEVICE || mode == Engine.VOCAL) && !hgOk) mode = Engine.SONG;
     }
 
     SharedPreferences prefs() { return app.getSharedPreferences("vp", Context.MODE_PRIVATE); }
@@ -104,6 +115,9 @@ public final class Core {
         loading = true;
         pause();
         release();
+        releaseVocal();
+        vocalFail = null;
+        vocalMsg = "";
         engine = null;
         uri = u;
         name = nm;
@@ -118,6 +132,7 @@ public final class Core {
                     loading = false;
                     engine = e;
                     setLabel(prepare(u) ? "▶ 를 눌러 재생하세요" : "이 파일은 재생할 수 없어요");
+                    if (mode == Engine.VOCAL) ensureVocal();
                     changed();
                 });
             } catch (Throwable t) {
@@ -160,6 +175,7 @@ public final class Core {
     void play() {
         if (player == null || loading || isPlaying()) return;
         player.start();
+        startVocal();
         h.removeCallbacks(vibLoop);
         h.post(vibLoop);
         try { app.startForegroundService(new Intent(app, PlayService.class)); } catch (Exception ignored) {}
@@ -169,6 +185,7 @@ public final class Core {
     void pause() {
         h.removeCallbacks(vibLoop);
         if (isPlaying()) player.pause();
+        pauseVocal();
         if (vib != null) vib.cancel();
         changed();
     }
@@ -180,21 +197,27 @@ public final class Core {
     void seek(int ms) {
         if (player == null) return;
         player.seekTo(ms);
+        if (vplayer != null) {
+            try { vplayer.seekTo(ms, MediaPlayer.SEEK_CLOSEST); } catch (Exception ignored) {}
+            vocalSkip = 1;
+        }
         if (isPlaying()) { h.removeCallbacks(vibLoop); h.postDelayed(vibLoop, 80); }
     }
 
     void kick() {
         if (isPlaying()) {
             h.removeCallbacks(vibLoop);
-            if (mode == Engine.DEVICE && vib != null) vib.cancel();
+            if ((mode == Engine.DEVICE || mode == Engine.VOCAL) && vib != null) vib.cancel();
             h.post(vibLoop);
         }
     }
 
     void setMode(int m) {
-        if (m == Engine.DEVICE && !hgOk) return;
+        if ((m == Engine.DEVICE || m == Engine.VOCAL) && !hgOk) return;
         mode = m;
         applyHg();
+        if (m == Engine.VOCAL) { ensureVocal(); startVocal(); } else pauseVocal();
+        applyVolume();
         save();
         kick();
         changed();
@@ -205,9 +228,117 @@ public final class Core {
     void setSound(boolean s) { sound = s; applyVolume(); save(); }
 
     void applyVolume() {
+        boolean voc = mode == Engine.VOCAL && vplayer != null;
         if (player != null) {
-            float v = sound ? 1f : 0f;
+            float v = sound ? (voc ? 0.7f : 1f) : 0f; // 보컬 변환일 땐 보컬이 겹쳐 들리니 원곡을 조금 줄임
             player.setVolume(v, v);
+        }
+        if (vplayer != null) {
+            float v = sound ? 1f : 0f; // 기기 변환과 똑같이: 소리를 켜야 잘 됨
+            vplayer.setVolume(v, v);
+        }
+    }
+
+    // ---------- 보컬 변환 ----------
+    File vocalFile(Uri u) {
+        return new File(app.getFilesDir(), "vocal_" + Integer.toHexString(u.toString().hashCode()) + "_v1.wav");
+    }
+
+    /** 이 노래의 보컬 파일이 없으면 만들고(처음 한 번만), 있으면 바로 준비 */
+    void ensureVocal() {
+        if (vplayer != null || vocalBusy || uri == null || loading || !hgOk || uri.equals(vocalFail)) return;
+        final Uri u = uri;
+        final File f = vocalFile(u);
+        if (f.length() > 1000) { prepareVocal(f); return; }
+        vocalBusy = true;
+        vocalMsg = "🗣 보컬 찾는 중 0%";
+        changed();
+        new Thread(() -> {
+            String err = null;
+            try {
+                short[][] st = Decoder.decodeStereo(app, u, Vocal.SR, p -> h.post(() -> vocalProgress("🗣 노래 읽는 중 " + Math.round(p * 100) + "%")));
+                short[] v = Vocal.separate(st[0], st[1], p -> h.post(() -> vocalProgress("🗣 보컬 뽑는 중 " + Math.round(p * 100) + "%")));
+                st = null;
+                File tmp = new File(app.getFilesDir(), "vocal_tmp.wav");
+                Vocal.writeWav(tmp, v, Vocal.SR);
+                File[] old = app.getFilesDir().listFiles();
+                if (old != null) for (File o : old) if (o.getName().startsWith("vocal_") && !o.equals(tmp)) o.delete();
+                if (!tmp.renameTo(f)) err = "보컬 파일을 저장하지 못했어요";
+            } catch (OutOfMemoryError e) {
+                err = "노래가 너무 길어서 보컬을 뽑지 못했어요";
+            } catch (Throwable t) {
+                err = "보컬을 뽑지 못했어요";
+            }
+            final String e2 = err;
+            h.post(() -> {
+                vocalBusy = false;
+                if (e2 != null) { vocalFail = u; vocalMsg = "⚠ " + e2; changed(); return; }
+                vocalMsg = "";
+                if (u.equals(uri) && mode == Engine.VOCAL) { prepareVocal(f); startVocal(); }
+                changed();
+            });
+        }).start();
+    }
+
+    void vocalProgress(String s) {
+        vocalMsg = s;
+        if (listener != null) listener.onChanged();
+    }
+
+    void prepareVocal(File f) {
+        try {
+            MediaPlayer p = new MediaPlayer();
+            AudioAttributes.Builder ab = new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC);
+            if (Build.VERSION.SDK_INT >= 29) ab.setHapticChannelsMuted(false);
+            p.setAudioAttributes(ab.build());
+            p.setWakeMode(app, PowerManager.PARTIAL_WAKE_LOCK);
+            p.setDataSource(f.getPath());
+            p.prepare();
+            vplayer = p;
+            if (Build.VERSION.SDK_INT >= 31) vhg = Hg.create(p.getAudioSessionId());
+            applyVolume();
+        } catch (Exception e) {
+            releaseVocal();
+            f.delete();
+            vocalFail = uri;
+            vocalMsg = "⚠ 보컬 파일을 틀지 못했어요";
+        }
+    }
+
+    void startVocal() {
+        if (vplayer == null || mode != Engine.VOCAL || !isPlaying()) return;
+        try {
+            vplayer.seekTo(player.getCurrentPosition(), MediaPlayer.SEEK_CLOSEST);
+            if (!vplayer.isPlaying()) vplayer.start();
+            vocalSkip = 1;
+        } catch (Exception ignored) {}
+    }
+
+    void pauseVocal() {
+        try { if (vplayer != null && vplayer.isPlaying()) vplayer.pause(); } catch (Exception ignored) {}
+    }
+
+    /** 원곡과 보컬이 어긋나면(0.05초 넘게) 보컬을 다시 맞춤 */
+    void syncVocal() {
+        if (vplayer == null) { ensureVocal(); return; }
+        try {
+            if (!vplayer.isPlaying()) { startVocal(); return; }
+            if (vocalSkip > 0) { vocalSkip--; return; }
+            int a = player.getCurrentPosition(), b = vplayer.getCurrentPosition();
+            if (Math.abs(a - b) > 50) {
+                vplayer.seekTo(a + 15, MediaPlayer.SEEK_CLOSEST);
+                vocalSkip = 1;
+            }
+        } catch (Exception ignored) {}
+    }
+
+    void releaseVocal() {
+        if (vhg != null && Build.VERSION.SDK_INT >= 31) { Hg.release(vhg); vhg = null; }
+        if (vplayer != null) {
+            try { vplayer.release(); } catch (Exception ignored) {}
+            vplayer = null;
         }
     }
 
