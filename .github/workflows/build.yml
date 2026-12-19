@@ -11,6 +11,10 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          path: repo
+
       - name: Write source files
         run: |
           mkdir -p src/app/src/main/java/com/jangyaz/vibeplayer src/app/src/main/res/values src/app/src/main/res/drawable src/app/src/main/res/mipmap-anydpi-v26
@@ -48,8 +52,8 @@ jobs:
                   applicationId 'com.jangyaz.vibeplayer'
                   minSdk 26
                   targetSdk 34
-                  versionCode 1
-                  versionName '1.0'
+                  versionCode 2
+                  versionName '1.1'
               }
 
               buildTypes {
@@ -302,42 +306,64 @@ jobs:
                   public long[] t; public int[] a; public boolean any;
               }
 
+              /** 10ms 칸 사이를 부드럽게 이어 준 소리 크기 */
+              public float levelSmooth(long ms) {
+                  if (ms < 0) return 0;
+                  int i = (int) (ms / 10);
+                  if (i >= env.length) return 0;
+                  float a = env[i], b = i + 1 < env.length ? env[i + 1] : 0;
+                  return a + (b - a) * ((ms % 10) / 10f);
+              }
+
               /**
-               * startMs부터 lenMs 동안의 진동 파형.
-               * SONG: 모터를 멜로디 음높이로 켰다 껐다 + 세기 조절(1ms 안의 켜진 비율만큼 세기를 줘서 음정을 더 정확하게)
-               * FLOW: 노래 크기를 그대로 진동 세기로
+               * startMs부터 lenMs 동안의 진동 파형 (1ms 단위 세기 0~255).
+               * - 소리 크기를 부드럽게 따라가고(빨리 켜지고 천천히 꺼짐) 작은 소리도 세게 키워서 끊기지 않게
+               * - SONG: 그 위에 멜로디 음높이로 세기를 출렁이게 해서 "웅~" 하는 음정을 냄 (모터는 계속 켜진 채)
+               * - FLOW: 음정 없이 노래 크기만 세게
+               * - 박자에서는 최대 세기로 "쿵"
                */
               public Wave build(long startMs, int lenMs, int mode, int sens, boolean ampCtl) {
-                  float th = (11 - sens) / 20f;
+                  final double gate = 0.04;
+                  final double gain = 0.55 + sens * 0.06;      // 세기 10 → 1.15배
+                  final double floor = 0.35 + sens * 0.045;    // 작은 소리도 이만큼은 세게
+                  final double aAtt = 1 - Math.exp(-1 / 4.0), aRel = 1 - Math.exp(-1 / 90.0);
+                  final int WARM = 250; // 앞부분을 미리 계산해서 이어 붙일 때 튀지 않게
                   int[] slot = new int[lenMs];
-                  double phase = 0;
-                  for (int k = 0; k < lenMs; k++) {
+                  double s = 0, phase = 0, freq = 0;
+                  float lastF = 0;
+                  long holdUntil = Long.MIN_VALUE;
+                  for (int k = -WARM; k < lenMs; k++) {
                       long ms = startMs + k;
-                      float lv = levelAt(ms);
-                      int amp = 0;
-                      if (mode == SONG) {
-                          float f0 = pitchAt(ms), f = 0, st = 0;
-                          if (f0 > 0 && lv >= th * 0.5f) { f = fold(f0); st = lv; }
-                          else {
-                              float bs = beatAt(ms, 70);
-                              if (bs > th * 0.8f) { f = 70; st = bs; }
+                      double raw = levelSmooth(ms);
+                      s += (raw - s) * (raw > s ? aAtt : aRel);
+                      float bs = beatAt(ms, 60);
+                      double amp = 0;
+                      if (s > gate || bs > 0.05f) {
+                          double fade = Math.max(0, Math.min(1, (s - gate) / 0.05));
+                          double base = Math.min(1, (floor + (1 - floor) * Math.sqrt(Math.min(1, s))) * gain) * fade;
+                          if (mode == SONG && ampCtl) {
+                              float f0 = pitchAt(ms);
+                              if (f0 > 0) { lastF = fold(f0); holdUntil = ms + 120; }
+                              float target = ms <= holdUntil ? lastF : 0;
+                              if (target > 0) {
+                                  freq = freq <= 0 ? target : freq + (target - freq) * 0.25; // 음 사이를 미끄러지듯
+                                  double dph = freq / 1000.0;
+                                  double sinAvg = (Math.cos(2 * Math.PI * phase) - Math.cos(2 * Math.PI * (phase + dph)))
+                                          / (2 * Math.PI * dph);
+                                  phase = (phase + dph) % 1.0;
+                                  double depth = 0.55 - sens * 0.03; // 세게 할수록 출렁임은 줄이고 힘은 더
+                                  base *= 1 - depth * (0.5 - 0.5 * sinAvg);
+                              } else freq = 0;
                           }
-                          if (f > 0) {
-                              double dph = f / 1000.0, duty = 0.5;
-                              double cov = (onMeasure(phase + dph, duty) - onMeasure(phase, duty)) / dph;
-                              phase += dph;
-                              float s = Math.min(1f, (0.45f + 0.55f * st) * (0.6f + sens / 12.5f));
-                              amp = ampCtl ? (int) Math.round(255 * s * cov) : (cov >= 0.5 ? 255 : 0);
-                          } else phase = 0;
-                      } else if (mode == FLOW) {
-                          float t0 = th * 0.6f;
-                          if (lv > t0) {
-                              float s = Math.min(1f, (lv - t0) / (1 - t0) * (0.6f + sens / 12f));
-                              if (ampCtl) amp = (int) (40 + 215 * s);
-                              else amp = (ms % 20) < Math.round(s * 20) ? 255 : 0;
-                          }
+                          amp = base;
+                          if (bs > 0) amp = Math.max(amp, Math.min(1, bs * (0.9 + sens * 0.04)));
                       }
-                      slot[k] = Math.max(0, Math.min(255, amp));
+                      if (k >= 0) {
+                          int a = (int) Math.round(amp * 255);
+                          if (!ampCtl) a = amp > 0.3 ? 255 : 0;
+                          else if (a < 255) a &= ~3; // 비슷한 세기는 묶어서 더 매끄럽게
+                          slot[k] = Math.max(0, Math.min(255, a));
+                      }
                   }
                   // 같은 세기끼리 합치기
                   ArrayList<long[]> seg = new ArrayList<>();
@@ -626,7 +652,7 @@ jobs:
               static final int REQ_PICK = 7;
               static final int BG = 0xFF150C24, PANEL = 0xFF221538, INK = 0xFFF4EEFF, MUTE = 0xFFA796C4,
                       ACC = 0xFFFF3D7F, SUP = 0xFF7C4DFF;
-              static final int CHUNK = 1250, EVERY = 1000;
+              static final int CHUNK = 2600, EVERY = 2000;
               static final String[] NOTE = {"도", "도#", "레", "레#", "미", "파", "파#", "솔", "솔#", "라", "라#", "시"};
 
               Engine engine;
@@ -634,7 +660,7 @@ jobs:
               Vibrator vib;
               boolean ampCtl, hgOk;
               Object hg; // HapticGenerator (안드로이드 12 이상)
-              int mode = Engine.SONG, sens = 7;
+              int mode = Engine.SONG, sens = 8;
               boolean sound = false, userSeeking = false, loading = false;
               int lastBeatIdx = -1;
 
@@ -646,7 +672,7 @@ jobs:
               Switch soundSw;
               final Handler h = new Handler(Looper.getMainLooper());
 
-              // ---------- 진동 루프: 1초마다 앞으로 1.25초 분량 파형을 보냄 ----------
+              // ---------- 진동 루프: 2초마다 앞으로 2.6초 분량 파형을 보냄 (끊김 최소화) ----------
               final Runnable vibLoop = new Runnable() {
                   @Override public void run() {
                       if (player == null || !player.isPlaying()) return;
@@ -689,7 +715,7 @@ jobs:
                   hgOk = Build.VERSION.SDK_INT >= 31 && Hg.available();
 
                   SharedPreferences sp = getSharedPreferences("vp", MODE_PRIVATE);
-                  sens = sp.getInt("sens", 7);
+                  sens = sp.getInt("sens2", 8);
                   mode = sp.getInt("mode", Engine.SONG);
                   sound = sp.getBoolean("sound", false);
                   if (mode == Engine.DEVICE && !hgOk) mode = Engine.SONG;
@@ -891,8 +917,9 @@ jobs:
                   panel.addView(so, lp(M, W, 14));
 
                   TextView hint = text(
-                          "🎤 HD 노래: 진동 모터를 멜로디 음높이대로 1초에 수백 번 떨게 해서 \"웅~\" 하고 노래를 불러요. 세기 조절이 되는 폰은 1ms마다 세기를 바꿔서 음정이 더 정확해요.\n"
-                                  + "🌊 강약: 노래 크기대로 부드럽게 진동해요.\n"
+                          "🎤 HD 노래: 모터를 계속 세게 돌리면서 멜로디 음높이대로 세기를 출렁여서 \"웅~\" 하고 노래를 불러요.\n"
+                                  + "🌊 강약: 음정 없이 노래 크기대로 제일 세고 부드럽게 진동해요.\n"
+                                  + "진동 세기를 올릴수록 작은 소리도 세게, 박자는 최대 세기로 쿵! 울려요.\n"
                                   + "📳 기기 변환: 안드로이드 12+ 일부 폰에 있는 '소리→진동' 기능을 그대로 써요. 소리를 켜야 잘 돼요.\n\n"
                                   + "💡 휴대폰을 책상이나 빈 상자 위에 엎어 두면 조이콘처럼 소리가 훨씬 크게 울려요. 진동이 약하면 휴대폰 설정의 진동 세기(미디어/터치)를 올려 주세요.",
                           13, MUTE, false);
@@ -934,7 +961,7 @@ jobs:
 
               void save() {
                   getSharedPreferences("vp", MODE_PRIVATE).edit()
-                          .putInt("sens", sens).putInt("mode", mode).putBoolean("sound", sound).apply();
+                          .putInt("sens2", sens).putInt("mode", mode).putBoolean("sound", sound).apply();
               }
 
               // ---------- 파일 ----------
@@ -1084,15 +1111,13 @@ jobs:
                       long t = nowMs();
                       float v = engine.levelAt(t);
                       for (int i = 0; i < pulse.bars.length; i++) pulse.bars[i] = engine.levelAt(t - i * 30L);
-                      float th = (11 - sens) / 20f, amp;
+                      float amp = Math.max(v > 0.04f ? (float) Math.sqrt(v) : 0, engine.beatAt(t, 120));
                       if (mode == Engine.SONG) {
                           float f0 = engine.pitchAt(t);
-                          amp = f0 > 0 && v > th * 0.5f ? v : engine.beatAt(t, 120);
-                          if (f0 > 0 && v > th * 0.5f)
+                          if (f0 > 0 && v > 0.04f)
                               pulse.label = "♪ " + noteName(f0) + " · " + Math.round(Engine.fold(f0)) + "Hz로 웅~";
-                          else pulse.label = amp > 0.05f ? "둥!" : "…";
+                          else pulse.label = amp > 0.05f ? "부우웅~" : "…";
                       } else if (mode == Engine.FLOW) {
-                          amp = v > th * 0.6f ? v : 0;
                           pulse.label = amp > 0.05f ? "부르르르… " + Math.round(amp * 100) + "%" : "…";
                       } else {
                           amp = v;
@@ -1159,12 +1184,29 @@ jobs:
               }
           }
           EOF_SRC
+          if [ -d ../repo/override ]; then cp -rv ../repo/override/. . ; fi
           find . -type f | sort
 
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+
+      - name: Signing key (same key every build, so updates install over the old app)
+        run: |
+          mkdir -p ~/.android
+          if [ ! -f repo/keystore/debug.keystore ]; then
+            mkdir -p repo/keystore
+            keytool -genkeypair -keystore repo/keystore/debug.keystore -storetype JKS -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 20000 -dname "CN=Android Debug,O=Android,C=US"
+            cd repo
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add keystore/debug.keystore
+            git commit -m "Add signing key [skip ci]"
+            git push
+            cd ..
+          fi
+          cp repo/keystore/debug.keystore ~/.android/debug.keystore
 
       - uses: gradle/actions/setup-gradle@v4
         with:
