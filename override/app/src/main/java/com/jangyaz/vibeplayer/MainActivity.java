@@ -41,7 +41,7 @@ public class MainActivity extends Activity implements Core.Listener {
     TextView fname, cur, dur, sensLabel, motorInfo, ringStatus, offLabel;
     Button play, ringSet;
     SeekBar seek, offBar;
-    Button[] modeBtn = new Button[3];
+    Button[] modeBtn = new Button[4];
     Switch soundSw, ringSw;
     final Handler h = new Handler(Looper.getMainLooper());
 
@@ -229,20 +229,30 @@ public class MainActivity extends Activity implements Core.Listener {
         row.addView(sc, scl);
         panel.addView(row);
 
-        // 모드
+        // 모드 (2줄 × 2칸)
         LinearLayout modes = new LinearLayout(this);
+        modes.setOrientation(LinearLayout.VERTICAL);
         modes.setBackground(round(BG, 16));
         modes.setPadding(dp(5), dp(5), dp(5), dp(5));
-        String[] names = {"🎤 HD 노래", "🌊 강약", core.hgOk ? "📳 기기 변환" : "📳 기기 변환\n(미지원)"};
-        for (int i = 0; i < 3; i++) {
-            final int m = i;
+        String[] names = {"🎤 HD 노래", "🌊 강약",
+                core.hgOk ? "📳 기기 변환" : "📳 기기 변환\n(미지원)",
+                core.hgOk ? "🗣 보컬 변환" : "🗣 보컬 변환\n(미지원)"};
+        LinearLayout mrow = null;
+        for (int i = 0; i < 4; i++) {
+            final int m = i == 3 ? Engine.VOCAL : i;
+            if (i % 2 == 0) {
+                mrow = new LinearLayout(this);
+                LinearLayout.LayoutParams rl = new LinearLayout.LayoutParams(M, W);
+                if (i > 0) rl.topMargin = dp(6);
+                modes.addView(mrow, rl);
+            }
             Button bt = button(names[i], BG, INK);
             bt.setTextSize(14);
             bt.setOnClickListener(v -> core.setMode(m));
-            if (i == 2 && !core.hgOk) { bt.setEnabled(false); bt.setAlpha(0.4f); bt.setTextSize(12); }
+            if (i >= 2 && !core.hgOk) { bt.setEnabled(false); bt.setAlpha(0.4f); bt.setTextSize(12); }
             LinearLayout.LayoutParams l = new LinearLayout.LayoutParams(0, W, 1);
-            if (i > 0) l.leftMargin = dp(6);
-            modes.addView(bt, l);
+            if (i % 2 == 1) l.leftMargin = dp(6);
+            mrow.addView(bt, l);
             modeBtn[i] = bt;
         }
         panel.addView(modes, lp(M, W, 14));
@@ -341,7 +351,8 @@ public class MainActivity extends Activity implements Core.Listener {
                 "🎤 HD 노래: 모터를 계속 세게 돌리면서 멜로디 음높이대로 세기를 출렁여서 \"웅~\" 하고 노래를 불러요.\n"
                         + "🌊 강약: 음정 없이 노래 크기대로 제일 세고 부드럽게 진동해요.\n"
                         + "진동 세기를 끝까지(최대) 올리면 소리가 나는 동안 휴대폰이 낼 수 있는 최대 세기로 진동해요.\n"
-                        + "📳 기기 변환: 안드로이드 12+ 일부 폰에 있는 '소리→진동' 기능을 그대로 써요. 소리를 켜야 잘 돼요.\n\n"
+                        + "📳 기기 변환: 안드로이드 12+ 일부 폰에 있는 '소리→진동' 기능을 그대로 써요. 소리를 켜야 잘 돼요.\n"
+                        + "🗣 보컬 변환: 노래에서 목소리만 뽑아서 기기 변환에 넣어요. 드럼·베이스가 빠져서 노래 부르는 소리가 진동으로 또렷해요. 처음 한 번은 보컬을 뽑느라 10~30초쯤 걸려요(다음부턴 바로). 소리를 켜면 보컬이 조금 더 크게 섞여 들려요.\n\n"
                         + "💡 휴대폰을 책상이나 빈 상자 위에 엎어 두면 조이콘처럼 소리가 훨씬 크게 울려요.",
                 13, MUTE, false);
         hint.setLineSpacing(0, 1.25f);
@@ -367,8 +378,8 @@ public class MainActivity extends Activity implements Core.Listener {
     }
 
     void refreshModeButtons() {
-        for (int i = 0; i < 3; i++) {
-            boolean on = i == core.mode;
+        for (int i = 0; i < 4; i++) {
+            boolean on = (i == 3 ? Engine.VOCAL : i) == core.mode;
             modeBtn[i].setBackground(round(on ? SUP : BG, 12));
             modeBtn[i].setTextColor(on ? 0xFFFFFFFF : INK);
         }
@@ -387,7 +398,8 @@ public class MainActivity extends Activity implements Core.Listener {
             dur.setText(fmt(d));
         }
         fname.setText(core.name != null ? "🎵 " + core.name : "");
-        if (!core.isPlaying()) pulse.label = core.label;
+        if (!core.isPlaying())
+            pulse.label = core.mode == Engine.VOCAL && !core.vocalMsg.isEmpty() && !core.loading ? core.vocalMsg : core.label;
         refreshModeButtons();
         boolean canRing = core.engine != null && core.uri != null && !core.loading;
         ringSet.setEnabled(canRing);
@@ -496,6 +508,10 @@ public class MainActivity extends Activity implements Core.Listener {
                 else pulse.label = amp > 0.05f ? "부우웅~" : "…";
             } else if (core.mode == Engine.FLOW) {
                 pulse.label = amp > 0.05f ? "부르르르… " + Math.round(amp * 100) + "%" : "…";
+            } else if (core.mode == Engine.VOCAL) {
+                amp = v;
+                pulse.label = core.vplayer != null ? "🗣 보컬을 진동으로 바꾸는 중"
+                        : core.vocalMsg.isEmpty() ? "🗣 보컬 준비 중…" : core.vocalMsg;
             } else {
                 amp = v;
                 pulse.label = "📳 기기가 소리를 진동으로 바꾸는 중";
