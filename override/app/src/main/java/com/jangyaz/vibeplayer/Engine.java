@@ -13,7 +13,7 @@ import java.util.Arrays;
  */
 public final class Engine {
     public static final int SR = 8000;
-    public static final int SONG = 0, FLOW = 1, DEVICE = 2;
+    public static final int SONG = 0, FLOW = 1, DEVICE = 2, RING = 3;
 
     public interface Progress { void on(float f); }
 
@@ -198,32 +198,38 @@ public final class Engine {
             long ms = startMs + k;
             double raw = levelSmooth(ms);
             s += (raw - s) * (raw > s ? aAtt : aRel);
-            float bs = beatAt(ms, 60);
+            float bs = beatAt(ms, mode == RING ? 90 : 60);
             double amp = 0;
             if (s > gate || bs > 0.05f) {
                 double fade = Math.max(0, Math.min(1, (s - gate) / 0.05));
-                double base = sens >= 10 ? fade // 최대: 소리가 있으면 항상 끝까지
-                        : Math.min(1, (floor + (1 - floor) * Math.sqrt(Math.min(1, s))) * gain) * fade;
-                if (mode == SONG && ampCtl) {
-                    float f0 = pitchAt(ms);
-                    if (f0 > 0) { lastF = fold(f0); holdUntil = ms + 120; }
-                    float target = ms <= holdUntil ? lastF : 0;
-                    if (target > 0) {
-                        freq = freq <= 0 ? target : freq + (target - freq) * 0.25; // 음 사이를 미끄러지듯
-                        double dph = freq / 1000.0;
-                        double sinAvg = (Math.cos(2 * Math.PI * phase) - Math.cos(2 * Math.PI * (phase + dph)))
-                                / (2 * Math.PI * dph);
-                        phase = (phase + dph) % 1.0;
-                        double depth = sens >= 10 ? 0.2 : 0.55 - sens * 0.03; // 세게 할수록 출렁임은 줄이고 힘은 더
-                        base *= 1 - depth * (0.5 - 0.5 * sinAvg);
-                    } else freq = 0;
+                if (mode == RING) { // 벨소리: 노래 크기는 중간 세기로, 박자는 쿵! 세게
+                    double lvl = (0.35 + 0.35 * Math.sqrt(Math.min(1, s))) * fade;
+                    double kick = bs > 0.05f ? 0.6 + 0.4 * bs : 0;
+                    amp = Math.min(1, Math.max(lvl, kick) * (0.6 + sens * 0.04));
+                } else {
+                    double base = sens >= 10 ? fade // 최대: 소리가 있으면 항상 끝까지
+                            : Math.min(1, (floor + (1 - floor) * Math.sqrt(Math.min(1, s))) * gain) * fade;
+                    if (mode == SONG && ampCtl) {
+                        float f0 = pitchAt(ms);
+                        if (f0 > 0) { lastF = fold(f0); holdUntil = ms + 120; }
+                        float target = ms <= holdUntil ? lastF : 0;
+                        if (target > 0) {
+                            freq = freq <= 0 ? target : freq + (target - freq) * 0.25; // 음 사이를 미끄러지듯
+                            double dph = freq / 1000.0;
+                            double sinAvg = (Math.cos(2 * Math.PI * phase) - Math.cos(2 * Math.PI * (phase + dph)))
+                                    / (2 * Math.PI * dph);
+                            phase = (phase + dph) % 1.0;
+                            double depth = sens >= 10 ? 0.2 : 0.55 - sens * 0.03; // 세게 할수록 출렁임은 줄이고 힘은 더
+                            base *= 1 - depth * (0.5 - 0.5 * sinAvg);
+                        } else freq = 0;
+                    }
+                    amp = base;
+                    if (bs > 0) amp = Math.max(amp, Math.min(1, bs * (0.9 + sens * 0.04)));
                 }
-                amp = base;
-                if (bs > 0) amp = Math.max(amp, Math.min(1, bs * (0.9 + sens * 0.04)));
             }
             if (k >= 0) {
                 int a = (int) Math.round(amp * 255);
-                if (!ampCtl) a = amp > 0.3 ? 255 : 0;
+                if (!ampCtl) a = mode == RING ? (bs > 0.05f ? 255 : 0) : (amp > 0.3 ? 255 : 0);
                 else if (a < 255) a &= ~3; // 비슷한 세기는 묶어서 더 매끄럽게
                 slot[k] = Math.max(0, Math.min(255, a));
             }
