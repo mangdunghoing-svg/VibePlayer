@@ -13,7 +13,7 @@ import java.util.Arrays;
  */
 public final class Engine {
     public static final int SR = 8000;
-    public static final int SONG = 0, FLOW = 1, DEVICE = 2, RING = 3;
+    public static final int SONG = 0, FLOW = 1, DEVICE = 2, RING = 3, VOCAL = 4;
 
     public interface Progress { void on(float f); }
 
