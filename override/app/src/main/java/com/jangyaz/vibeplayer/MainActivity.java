@@ -42,7 +42,7 @@ public class MainActivity extends Activity implements Core.Listener {
     Button play, ringSet;
     SeekBar seek, offBar;
     Button[] modeBtn = new Button[4];
-    Switch soundSw, ringSw;
+    Switch soundSw, ringSw, repeatSw;
     final Handler h = new Handler(Looper.getMainLooper());
 
     // ---------- 화면 갱신 ----------
@@ -292,6 +292,21 @@ public class MainActivity extends Activity implements Core.Listener {
         soundSw.setOnCheckedChangeListener((v, c) -> core.setSound(c));
         so.addView(soundSw);
         panel.addView(so, lp(M, W, 14));
+
+        // 반복 재생
+        LinearLayout rpt = new LinearLayout(this);
+        rpt.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout rptT = new LinearLayout(this);
+        rptT.setOrientation(LinearLayout.VERTICAL);
+        rptT.addView(text("🔁 반복 재생", 15, INK, true));
+        rptT.addView(text("노래가 끝나면 처음부터 다시 틀어요", 13, MUTE, false));
+        rpt.addView(rptT, new LinearLayout.LayoutParams(0, W, 1));
+        repeatSw = new Switch(this);
+        repeatSw.setChecked(core.repeat);
+        tint(repeatSw);
+        repeatSw.setOnCheckedChangeListener((v, c) -> core.setRepeat(c));
+        rpt.addView(repeatSw);
+        panel.addView(rpt, lp(M, W, 14));
 
         panel.addView(text("🔒 앱을 나가거나 화면을 꺼도 계속 재생돼요. 알림에서 일시정지·끄기를 할 수 있어요.", 13, MUTE, false), lp(M, W, 12));
 
