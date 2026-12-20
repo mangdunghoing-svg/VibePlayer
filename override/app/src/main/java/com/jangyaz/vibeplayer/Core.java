@@ -37,7 +37,7 @@ public final class Core {
     Engine engine;
     MediaPlayer player;
     Vibrator vib;
-    boolean ampCtl, hgOk, sound, loading;
+    boolean ampCtl, hgOk, sound, loading, repeat;
     Object hg; // HapticGenerator (안드로이드 12 이상)
     int mode, sens;
     Uri uri;
@@ -86,13 +86,14 @@ public final class Core {
         sens = sp.getInt("sens3", 10);
         mode = sp.getInt("mode", Engine.SONG);
         sound = sp.getBoolean("sound", false);
+        repeat = sp.getBoolean("repeat", false);
         if ((mode == Engine.DEVICE || mode == Engine.VOCAL) && !hgOk) mode = Engine.SONG;
     }
 
     SharedPreferences prefs() { return app.getSharedPreferences("vp", Context.MODE_PRIVATE); }
 
     void save() {
-        prefs().edit().putInt("sens3", sens).putInt("mode", mode).putBoolean("sound", sound).apply();
+        prefs().edit().putInt("sens3", sens).putInt("mode", mode).putBoolean("sound", sound).putBoolean("repeat", repeat).apply();
     }
 
     boolean isPlaying() {
@@ -160,6 +161,7 @@ public final class Core {
             player.prepare();
             applyVolume();
             player.setOnCompletionListener(mp -> {
+                if (repeat && restart()) return; // 반복 재생: 처음부터 다시
                 pause();
                 setLabel("끝! 다시 들으려면 ▶");
             });
@@ -226,6 +228,25 @@ public final class Core {
     void setSens(int s) { sens = s; save(); kick(); }
 
     void setSound(boolean s) { sound = s; applyVolume(); save(); }
+
+    void setRepeat(boolean r) { repeat = r; save(); changed(); }
+
+    /** 노래가 끝났을 때 처음부터 다시 (진동·보컬도 같이 처음으로) */
+    boolean restart() {
+        try {
+            player.seekTo(0);
+            player.start();
+            if (vplayer != null) {
+                try { vplayer.seekTo(0, MediaPlayer.SEEK_CLOSEST); } catch (Exception ignored) {}
+            }
+            startVocal();
+            kick();
+            changed();
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
 
     void applyVolume() {
         boolean voc = mode == Engine.VOCAL && vplayer != null;
